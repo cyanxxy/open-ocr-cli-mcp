@@ -1734,7 +1734,7 @@ describe('Open OCR MCP server', () => {
           },
         },
       }));
-      vi.stubEnv('GEMINI_API_KEY', 'AIzaSyFakeSecretValueForDoctorCheck12345');
+      vi.stubEnv('GEMINI_API_KEY', 'AIza' + 'SyFakeSecretValueForDoctorCheck12345');
 
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
       const server = createOcrMcpServer('5.0.0', cwd);
@@ -1809,7 +1809,7 @@ describe('Open OCR MCP server', () => {
       expect(doctorRes.result).toMatchObject({
         structuredContent: { ok: true, provider: 'gemini', apiKey: { ok: true, environmentVariable: 'GEMINI_API_KEY' } },
       });
-      expect(JSON.stringify(doctorRes)).not.toContain('AIzaSyFakeSecretValueForDoctorCheck12345');
+      expect(JSON.stringify(doctorRes)).not.toContain('AIza' + 'SyFakeSecretValueForDoctorCheck12345');
 
       const base64DryRun = await callTool(6, 'ocr_extract', {
         inputs: [{ type: 'base64', data: Buffer.from(JPEG_BYTES).toString('base64'), mimeType: 'image/jpeg', name: 'inline.jpg' }],

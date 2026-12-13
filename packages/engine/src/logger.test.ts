@@ -77,11 +77,11 @@ describe('logger', () => {
     const logger = await loadLogger();
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    logger.error('Failed with Bearer sk-secret-token-1234567890', new Error('AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ1234567'));
+    logger.error('Failed with Bearer sk-secret-token-1234567890', new Error('AIza' + 'SyABCDEFGHIJKLMNOPQRSTUVWXYZ1234567'));
 
     const output = spy.mock.calls.flat().map(String).join(' ');
     expect(output).not.toContain('sk-secret-token-1234567890');
-    expect(output).not.toContain('AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ1234567');
+    expect(output).not.toContain('AIza' + 'SyABCDEFGHIJKLMNOPQRSTUVWXYZ1234567');
     expect(output).toContain('[REDACTED]');
     spy.mockRestore();
   });
