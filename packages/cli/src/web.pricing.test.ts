@@ -55,11 +55,12 @@ describe('Gemini Web OCR pricing', () => {
   });
 
   it('uses an isolated runtime for each standalone Web OCR invocation', async () => {
-    const before = getProviderUsage();
+    const unrelated = createProviderExecutionContext();
+    const before = getProviderUsage(unrelated);
     const signal = new AbortController().signal;
     await runWebExtraction([url], 'combined', options(), signal);
     await runWebExtraction([url], 'combined', options(), signal);
     expect(mockInteractionCreate).toHaveBeenCalledTimes(2);
-    expect(getProviderUsage()).toEqual(before);
+    expect(getProviderUsage(unrelated)).toEqual(before);
   });
 });

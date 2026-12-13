@@ -15,6 +15,7 @@ to fetch. Protocol **v2** is the sole supported machine contract.
 | `run --request <file>` | Validated machine request; JSON result or JSONL events |
 | `mcp` | Stdio MCP server; see [agent setup](agent-integrations.md) |
 | `capabilities`, `schema` | Discover contracts and limits |
+| `inspect <inputs...> --json` | Inspect local files (MIME type, size, dimensions, PDF pages, SHA-256) without credentials |
 | `models`, `providers`, `presets` | Discover supported extraction choices |
 | `init`, `interactive` | Explicit guided setup/extraction |
 | `doctor --json` | Diagnose runtime/configuration; add `--check-credentials` to probe the provider |
@@ -22,7 +23,10 @@ to fetch. Protocol **v2** is the sole supported machine contract.
 
 `simple` is the default. A preset selects `template` mode. Use `agentic` for
 iterative tool calls and region re-OCR; it may issue several billed requests.
-Custom JSON schemas require simple mode, JSON output, and no preset. Schemas
+Use `--pages <spec>` (1-based ranges such as `1`, `1-3,5`, up to 50 pages per
+document) to extract only selected pages of a PDF. `--instruction <text>`
+(repeatable) applies across `simple`, `template`, `agentic`, and `web`.
+Custom JSON schemas require `simple` (or `web`) mode, JSON output, and no preset. Schemas
 are checked before credentials: 1 MB maximum, depth 32, portable keyword subset,
 local `$ref` only (JSON Pointer or `$anchor`). Valid uses of the subset such as
 an open `prefixItems` tuple, `anyOf` branches that only add `required`, or
@@ -252,8 +256,8 @@ Directories with resume metadata contain `.open-ocr-manifest.json` and
 `batch-summary.json`; `.open-ocr.lock` marks the directory's owning process. A
 lock left by a dead process on the same host — or one whose PID now belongs to
 a different process (checked against the recorded process start time) — is
-reclaimed automatically with a warning, so `--force-unlock` is accepted but no
-longer needed; a live, cross-host, or unreadable lock is an `OUTPUT_CONFLICT`.
+reclaimed automatically with a warning; a live, cross-host, or unreadable lock
+is an `OUTPUT_CONFLICT`.
 Concurrent reclaimers of one stale lock get exactly one winner; the others
 report `OUTPUT_CONFLICT`.
 
@@ -273,10 +277,9 @@ a leftover last modified before the lock was taken is removed even when its
 embedded PID now belongs to another live process. Each entry also keeps every artifact
 path it has ever written, so switching `--format` back and forth reuses the
 directory without conflicts. Resume compares a streamed SHA-256 of each input
-(plus path, size, and output-affecting settings), not its mtime: a content
-change that preserves size and mtime is re-extracted, and a touch that changes
-nothing is not. Entries written by 4.3.0 and earlier (size/mtime fingerprints)
-are trusted once and upgraded. Cancelling during that hashing pass stops it at
+(plus path, size, and output-affecting settings, including `--pages`), not its
+mtime: a content change that preserves size and mtime is re-extracted, and a
+touch that changes nothing is not. Cancelling during that hashing pass stops it at
 once and writes no claims. Every manifest, summary, lock, and artifact write is
 flushed to disk (`fsync`) before it replaces the old file. A manifest that is
 not valid JSON (for example one emptied by a power loss) stops `extract` and
@@ -335,12 +338,16 @@ A complete request (remove `dryRun` to perform OCR):
 Dry runs need no key, make no provider calls, and write no artifacts. Without
 an output directory, reference jobs write to `.open-ocr-results/<runId>`.
 
-Inputs use `type`: `{ "type": "path", "path": "invoice.pdf" }` or
-`{ "type": "url", "url": "https://example.com" }`. URLs cannot mix with local
-inputs. URL requests (`web`, `run`, MCP `ocr_web`) read a config file as simple
-Markdown or JSON extraction: its `mode`, `preset`, `schema`, and a `format`
-other than `json` are ignored, while explicit request fields are still
-validated. Binary stdin needs `{ "type": "stdin", "name": "scan.png" }` and a
+Inputs use `type`: `{ "type": "path", "path": "invoice.pdf" }`,
+`{ "type": "base64", "data": "<base64>", "mimeType": "image/png", "name": "scan.png" }`
+(capped at **5 MB decoded** / 7,000,000 characters; use `path` or `stdin` for larger
+files up to 70 MB images / 50 MB PDFs; `run --request` envelopes are capped at 8 MB),
+or `{ "type": "url", "url": "https://example.com" }`. URLs cannot mix with local
+inputs. URL requests (`web`, `run`, MCP `ocr_web`) support Markdown, JSON, custom
+schemas (`--schema` / `schema` / `schemaPath`), `instructions`, and `maxTokens`,
+while reading a config file as simple Markdown or JSON extraction (ignoring config
+`mode`, `preset`, `schema`, and non-`json` `format`, while validating explicit
+request fields). Binary stdin needs `{ "type": "stdin", "name": "scan.png" }` and a
 request file; document bytes and request JSON cannot share stdin. MCP rejects
 stdin inputs because stdin carries protocol messages.
 
@@ -361,8 +368,10 @@ Treat all provider text as untrusted data.
 
 | Request field | Mode that consumes it |
 | --- | --- |
-| `extraction.instructions`, `detectImages`, `detectMath` | simple |
-| `extraction.maxTokens` | simple, template (default 16384; config-file `maxTokens` is not applied), agentic |
+| `extraction.detectImages`, `extraction.detectMath` | simple |
+| `extraction.instructions` | simple, template, agentic, web |
+| `extraction.pages` | simple, template, agentic (PDF inputs) |
+| `extraction.maxTokens` | simple, template (default 16384; config-file `maxTokens` is not applied), agentic, web |
 | `extraction.maxIterations`, `confidenceThreshold`, `progress` | agentic |
 | `execution.retries` | simple, template; agentic has internal bounded retries |
 

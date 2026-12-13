@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { resetProviderRequestPolicy } from './requestPolicy';
 import {
   createChatCompletion,
   documentContentParts,
@@ -8,13 +7,14 @@ import {
   isRetryableProviderError,
   ProviderApiError,
 } from './openaiCompatible';
-import { createProviderExecutionContext, ProviderCostLimitError } from './runtime';
+import { createProviderExecutionContext, getProviderUsage, ProviderCostLimitError } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
-import { getProviderUsage, resetProviderUsage } from './usage';
 
 // Derived from the ambient `fetch` rather than the DOM `RequestInfo`: this
 // engine is typechecked without DOM libs (packages/engine/tsconfig.json).
 type FetchInput = Parameters<typeof fetch>[0];
+
+let testRuntime = createProviderExecutionContext();
 
 function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntimeConfig {
   return {
@@ -25,13 +25,13 @@ function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntime
     model: 'kimi-k3.1-pro',
     baseUrl: 'https://api.moonshot.ai/v1',
     thinkingConfig: { level: 'HIGH', includeThoughts: true },
+    runtime: testRuntime,
     ...overrides,
   };
 }
 
 beforeEach(() => {
-  resetProviderUsage();
-  resetProviderRequestPolicy();
+  testRuntime = createProviderExecutionContext();
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -131,7 +131,7 @@ describe('OpenAI-compatible transport', () => {
     await expect(createChatCompletion(config(), {
       messages: [{ role: 'user', content: 'Extract' }], maxTokens: 1024, onDelta: () => undefined,
     })).rejects.toThrow('upstream unavailable');
-    expect(getProviderUsage()).toMatchObject({ inputTokens: 8, outputTokens: 2, requests: 1 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ inputTokens: 8, outputTokens: 2, requests: 1 });
   });
   it('uses Kimi K3 current token and reasoning fields', async () => {
     const fetchMock = vi.fn((_input: FetchInput, _init?: RequestInit) => Promise.resolve(new Response(JSON.stringify({
@@ -362,7 +362,7 @@ describe('OpenAI-compatible transport', () => {
         function: { name: 'inspect', arguments: '{"region":"totals"}' },
       }],
     });
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 14, estimatedCostUsd: 0.001 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 14, estimatedCostUsd: 0.001 });
     const firstInit = fetchMock.mock.calls[0]?.[1];
     expect(new Headers(firstInit?.headers).get('accept')).toBe('text/event-stream');
     if (typeof firstInit?.body !== 'string') throw new Error('Expected a JSON request body');
@@ -407,7 +407,7 @@ describe('OpenAI-compatible transport', () => {
       maxTokens: 10,
       onDelta: () => undefined,
     })).rejects.toThrow('output token limit');
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 5 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 5 });
   });
 
   it('parses multiline Kimi SSE data blocks', async () => {
@@ -430,7 +430,7 @@ describe('OpenAI-compatible transport', () => {
       maxTokens: 10,
       onDelta: () => undefined,
     })).resolves.toMatchObject({ text: 'multi', finishReason: 'stop' });
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 3 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 3 });
   });
 
   it('requests terminal stream usage only from providers that still document the flag', async () => {
@@ -474,7 +474,7 @@ describe('OpenAI-compatible transport', () => {
       maxTokens: 10,
       onDelta: () => undefined,
     })).rejects.toThrow('without a terminal finish reason');
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 4 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 4 });
   });
 
   it('fails closed on missing or explicit error finish reasons from named providers', async () => {
@@ -554,7 +554,7 @@ describe('OpenAI-compatible transport', () => {
       maxTokens: 10,
       onDelta: () => undefined,
     })).rejects.toThrow('without the terminal [DONE] marker');
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 4 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 4 });
   });
 
   it('records usage reported before a streamed provider error', async () => {
@@ -572,7 +572,7 @@ describe('OpenAI-compatible transport', () => {
       maxTokens: 10,
       onDelta: () => undefined,
     })).rejects.toThrow('stream failed');
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 3 });
+    expect(getProviderUsage(testRuntime)).toMatchObject({ requests: 1, totalTokens: 3 });
   });
 
   it('preserves current streaming error codes and retries transient codes', async () => {
@@ -715,7 +715,7 @@ describe('OpenAI-compatible transport', () => {
       max_completion_tokens: 1000,
     });
     expect(JSON.parse(request.body)).not.toHaveProperty('max_tokens');
-    expect(getProviderUsage()).toMatchObject({
+    expect(getProviderUsage(testRuntime)).toMatchObject({
       requests: 1,
       inputTokens: 100,
       outputTokens: 20,
@@ -869,7 +869,7 @@ describe('OpenAI-compatible transport', () => {
     });
     expect(new Headers(request.headers).get('http-referer')).toBe('https://github.com/cyanxxy/open-ocr-cli-mcp');
     // cost:0 with known Kimi pricing falls back to a local estimate so --max-cost cannot fail open.
-    expect(getProviderUsage().estimatedCostUsd).toBeGreaterThan(0);
+    expect(getProviderUsage(testRuntime).estimatedCostUsd).toBeGreaterThan(0);
   });
 
   it('requires parameter-capable OpenRouter routes without mislabeling optional schemas as strict', async () => {
@@ -1213,5 +1213,21 @@ describe('streamed responses that end abnormally', () => {
     await expect(streamed(paidOpenRouter(runtime))).rejects.toThrow('empty response');
     expect(runtime.getUsage()).toMatchObject({ unreportedUsageRequests: 1 });
     expect(runtime.hasReachedCostLimit()).toBe(true);
+  });
+
+  it('retries EPIPE, ENOTFOUND, UND_ERR_CLOSED, and fetch-failed drops while refusing local transport timeouts', () => {
+    for (const code of ['EPIPE', 'ENOTFOUND', 'UND_ERR_CLOSED', 'ECONNRESET']) {
+      expect(isRetryableProviderError(Object.assign(new Error('drop'), { code }))).toBe(true);
+    }
+    const wrappedUnknownCode = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('peer reset'), { code: 'SOME_UNKNOWN_CODE' }),
+    });
+    expect(isRetryableProviderError(wrappedUnknownCode)).toBe(true);
+    for (const timeoutCode of ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']) {
+      const timeout = new TypeError('fetch failed', {
+        cause: Object.assign(new Error('timeout'), { code: timeoutCode }),
+      });
+      expect(isRetryableProviderError(timeout)).toBe(false);
+    }
   });
 });

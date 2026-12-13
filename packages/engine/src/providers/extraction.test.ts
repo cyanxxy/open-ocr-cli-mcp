@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { getExtractionPreset } from '../templates';
 import {
@@ -6,9 +6,8 @@ import {
   extractStructuredWithProvider,
   extractTextWithProvider,
 } from './extraction';
-import { resetProviderRequestPolicy } from './requestPolicy';
+import { createProviderExecutionContext } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
-import { resetProviderUsage } from './usage';
 
 function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntimeConfig {
   return {
@@ -19,6 +18,7 @@ function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntime
     model: 'google/gemini-3.8-flash',
     baseUrl: 'https://openrouter.ai/api/v1',
     thinkingConfig: { level: 'MEDIUM', includeThoughts: false },
+    runtime: createProviderExecutionContext(),
     ...overrides,
   };
 }
@@ -39,11 +39,6 @@ function requestBody(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknow
   }
   return parsed as Record<string, unknown>;
 }
-
-beforeEach(() => {
-  resetProviderRequestPolicy();
-  resetProviderUsage();
-});
 
 afterEach(() => vi.unstubAllGlobals());
 

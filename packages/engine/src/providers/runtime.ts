@@ -1,3 +1,5 @@
+import type { GeminiModel } from '../gemini/types';
+import { abortReason, isRecord, waitAbortable } from '../shared';
 import { estimateProviderRequestCostUsd } from './registry';
 import type { ProviderRuntimeConfig, ProviderUsageSnapshot } from './types';
 
@@ -7,11 +9,10 @@ export interface ProviderRequestPolicy {
 }
 
 export interface ProviderRequestSlotOptions {
-  /** Cleanup calls still use the shared rate gate but must not be blocked by a completed job's cost ceiling. */
   ignoreCostLimit?: boolean;
 }
 
-type UsagePricingConfig = Pick<
+export type UsagePricingConfig = Pick<
   ProviderRuntimeConfig,
   'provider' | 'model' | 'inputPricePerMillionUsd' | 'outputPricePerMillionUsd'
 >;
@@ -24,10 +25,6 @@ interface UsageMeasurement {
   cachedTokens: number;
   totalTokens: number;
   exactCost?: number;
-  /**
-   * OpenRouter BYOK: `cost` is the OpenRouter fee only and the upstream
-   * provider's charge was not reported, so `exactCost` is not the whole spend.
-   */
   exactCostExcludesUpstream?: boolean;
   usesOpenAITokenAccounting: boolean;
 }
@@ -37,31 +34,23 @@ interface MutableUsage extends ProviderUsageSnapshot {
   unmeteredPaidRequests: number;
 }
 
-function emptyUsage(): MutableUsage {
-  return {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    thoughtTokens: 0,
-    toolTokens: 0,
-    cachedTokens: 0,
-    totalTokens: 0,
-    estimatedCostUsd: 0,
-    unreportedUsageRequests: 0,
-    unmeteredPaidRequests: 0,
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const emptyUsage = (): MutableUsage => ({
+  requests: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  thoughtTokens: 0,
+  toolTokens: 0,
+  cachedTokens: 0,
+  totalTokens: 0,
+  estimatedCostUsd: 0,
+  unreportedUsageRequests: 0,
+  unmeteredPaidRequests: 0,
+});
 
 function numberAt(record: Record<string, unknown>, ...keys: string[]): number {
   for (const key of keys) {
     const value = record[key];
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return Math.max(0, Math.trunc(value));
-    }
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
   }
   return 0;
 }
@@ -79,11 +68,6 @@ function nestedNumber(record: Record<string, unknown>, key: string, ...nestedKey
   return isRecord(nested) ? numberAt(nested, ...nestedKeys) : 0;
 }
 
-/**
- * The upstream provider's charge on an OpenRouter BYOK request, which the user
- * pays on their own key: `cost_details.upstream_inference_cost`, or its
- * input/output split. OpenRouter reports it as 0 or null for non-BYOK requests.
- */
 function upstreamInferenceCost(candidate: Record<string, unknown>): number | undefined {
   const details = candidate.cost_details;
   if (!isRecord(details)) return undefined;
@@ -106,14 +90,8 @@ function usageMeasurement(response: unknown): UsageMeasurement | undefined {
   );
   const outputTokens = numberAt(
     candidate,
-    // GenerateContent uses candidatesTokenCount, while the SDK's shared
-    // UsageMetadata shape uses responseTokenCount on newer surfaces. Accept
-    // both, plus their wire aliases, without making one API impersonate the
-    // other in tests.
-    'responseTokenCount', 'response_token_count',
-    'candidatesTokenCount', 'candidates_token_count',
-    'totalOutputTokens', 'total_output_tokens',
-    'completion_tokens', 'output_tokens',
+    'responseTokenCount', 'response_token_count', 'candidatesTokenCount', 'candidates_token_count',
+    'totalOutputTokens', 'total_output_tokens', 'completion_tokens', 'output_tokens',
   );
   const thoughtTokens = numberAt(
     candidate,
@@ -133,8 +111,6 @@ function usageMeasurement(response: unknown): UsageMeasurement | undefined {
   );
   const usesOpenAITokenAccounting = 'completion_tokens' in candidate || 'output_tokens' in candidate;
   const reportedCost = optionalNumberAt(candidate, 'cost', 'estimated_cost', 'estimated_cost_usd');
-  // On an OpenRouter BYOK request `cost` is the OpenRouter fee only; the
-  // upstream charge is reported separately and is part of the real spend.
   const upstreamCost = upstreamInferenceCost(candidate);
   const hasUpstreamCost = upstreamCost !== undefined && upstreamCost > 0;
   const exactCostExcludesUpstream = candidate.is_byok === true && !hasUpstreamCost;
@@ -144,7 +120,6 @@ function usageMeasurement(response: unknown): UsageMeasurement | undefined {
     thoughtTokens,
     toolTokens,
     cachedTokens,
-    // Gemini reports tool-use (URL context) tokens apart from the prompt.
     totalTokens: reportedTotal
       || inputTokens + outputTokens + (usesOpenAITokenAccounting ? 0 : thoughtTokens + toolTokens),
     exactCost: hasUpstreamCost ? (reportedCost ?? 0) + upstreamCost : reportedCost,
@@ -155,39 +130,25 @@ function usageMeasurement(response: unknown): UsageMeasurement | undefined {
 
 function combineUsageMeasurements(responses: readonly unknown[]): UsageMeasurement | undefined {
   const measurements = responses
-    .map((response) => usageMeasurement(response))
-    .filter((measurement): measurement is UsageMeasurement => measurement !== undefined);
+    .map(usageMeasurement)
+    .filter((entry): entry is UsageMeasurement => entry !== undefined);
   if (measurements.length === 0) return undefined;
-  const allHaveExactCost = measurements.every((measurement) => measurement.exactCost !== undefined);
-  return measurements.reduce<UsageMeasurement>((combined, measurement) => ({
-    inputTokens: combined.inputTokens + measurement.inputTokens,
-    outputTokens: combined.outputTokens + measurement.outputTokens,
-    thoughtTokens: combined.thoughtTokens + measurement.thoughtTokens,
-    toolTokens: combined.toolTokens + measurement.toolTokens,
-    cachedTokens: combined.cachedTokens + measurement.cachedTokens,
-    totalTokens: combined.totalTokens + measurement.totalTokens,
-    ...(allHaveExactCost
-      ? { exactCost: (combined.exactCost ?? 0) + (measurement.exactCost ?? 0) }
-      : {}),
-    ...(combined.exactCostExcludesUpstream || measurement.exactCostExcludesUpstream
-      ? { exactCostExcludesUpstream: true }
-      : {}),
-    usesOpenAITokenAccounting:
-      combined.usesOpenAITokenAccounting || measurement.usesOpenAITokenAccounting,
+  const allHaveExactCost = measurements.every((entry) => entry.exactCost !== undefined);
+  return measurements.reduce<UsageMeasurement>((sum, entry) => ({
+    inputTokens: sum.inputTokens + entry.inputTokens,
+    outputTokens: sum.outputTokens + entry.outputTokens,
+    thoughtTokens: sum.thoughtTokens + entry.thoughtTokens,
+    toolTokens: sum.toolTokens + entry.toolTokens,
+    cachedTokens: sum.cachedTokens + entry.cachedTokens,
+    totalTokens: sum.totalTokens + entry.totalTokens,
+    ...(allHaveExactCost ? { exactCost: (sum.exactCost ?? 0) + (entry.exactCost ?? 0) } : {}),
+    ...(sum.exactCostExcludesUpstream || entry.exactCostExcludesUpstream ? { exactCostExcludesUpstream: true } : {}),
+    usesOpenAITokenAccounting: sum.usesOpenAITokenAccounting || entry.usesOpenAITokenAccounting,
   }), {
-    inputTokens: 0,
-    outputTokens: 0,
-    thoughtTokens: 0,
-    toolTokens: 0,
-    cachedTokens: 0,
-    totalTokens: 0,
+    inputTokens: 0, outputTokens: 0, thoughtTokens: 0, toolTokens: 0, cachedTokens: 0, totalTokens: 0,
     ...(allHaveExactCost ? { exactCost: 0 } : {}),
     usesOpenAITokenAccounting: false,
   });
-}
-
-function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new DOMException('Operation aborted', 'AbortError');
 }
 
 function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -202,33 +163,14 @@ function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Promise<v
     signal.addEventListener('abort', onAbort, { once: true });
     void promise.then(
       () => { cleanup(); resolve(); },
-      (error: unknown) => {
-        cleanup();
-        reject(error instanceof Error ? error : new Error(String(error)));
-      },
+      (error: unknown) => { cleanup(); reject(error instanceof Error ? error : new Error(String(error))); },
     );
-  });
-}
-
-function wait(delayMs: number, signal?: AbortSignal): Promise<void> {
-  if (delayMs <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timeout);
-      reject(signal ? abortReason(signal) : new DOMException('Operation aborted', 'AbortError'));
-    };
-    const timeout = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, delayMs);
-    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
 export class ProviderCostLimitError extends Error {
   constructor(
     readonly limitUsd: number,
-    /** The cap tripped because a paid response carried no usage, not on spend. */
     readonly usageUnknown = false,
   ) {
     super(usageUnknown
@@ -247,21 +189,13 @@ function isPaidPricing(pricing: UsagePricingConfig | undefined): boolean {
   }
 }
 
-/**
- * Per-job provider accounting and request gate. A context can be shared by all
- * documents in one batch without leaking rate or cost state into another job.
- */
+/** Per-job provider accounting, cost ceiling, and evenly-spaced RPM request gate. */
 export class ProviderExecutionContext {
   private usage = emptyUsage();
-  /** Request slots granted: every HTTP attempt that passed the gate. */
   private attempts = 0;
-  /** Requests whose usage was measured (direct library callers may skip the gate). */
   private measuredRequests = 0;
-  /** Spend already recorded by earlier runs of the same resumable job. */
   private priorCostUsd = 0;
-  /** A paid, cost-capped response arrived without usage: the cap cannot be verified. */
   private usageUnknownUnderCap = false;
-  /** An earlier run of the same resumable job sent paid requests whose spend is unknown. */
   private priorUsageUnknown = false;
   private usageListener: (() => void) | undefined;
   private intervalMs = 0;
@@ -276,8 +210,8 @@ export class ProviderExecutionContext {
   }
 
   configure(policy: ProviderRequestPolicy): void {
-    const requestsPerMinute = policy.requestsPerMinute ?? 0;
-    this.intervalMs = requestsPerMinute > 0 ? 60_000 / requestsPerMinute : 0;
+    const rpm = policy.requestsPerMinute ?? 0;
+    this.intervalMs = rpm > 0 ? 60_000 / rpm : 0;
     this.maxCostUsd = policy.maxCostUsd;
     this.previousRequestAt = 0;
     this.queue = Promise.resolve();
@@ -288,44 +222,27 @@ export class ProviderExecutionContext {
     this.priorUsageUnknown = false;
   }
 
-  /**
-   * Spend a resumed job already recorded. `--max-cost` bounds the job, not each
-   * rerun, so the cap compares against prior plus current spend.
-   */
   setPriorCostUsd(costUsd: number): void {
     this.priorCostUsd = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
   }
 
-  /**
-   * An earlier run of a resumed job sent paid requests that reported no usage,
-   * so the job's cumulative spend is unknown. Under `--max-cost` this closes the
-   * gate for this run the same way an unmetered response would. Like the prior
-   * cost, it survives {@link resetUsage} and is cleared only by {@link configure}.
-   */
   setPriorUsageUnknown(): void {
     this.priorUsageUnknown = this.maxCostUsd !== undefined;
   }
 
-  /**
-   * Called synchronously after every recorded response, measured or unreported,
-   * so a host can persist spend as it accrues. Pass undefined to remove it.
-   * A listener that throws is ignored: accounting must never fail a request.
-   */
   setUsageListener(listener: (() => void) | undefined): void {
     this.usageListener = listener;
   }
 
   private notifyUsageListener(): void {
-    const listener = this.usageListener;
-    if (!listener) return;
+    if (!this.usageListener) return;
     try {
-      listener();
+      this.usageListener();
     } catch {
-      // A persistence hook must not turn a recorded response into a failure.
+      // Persistence hook errors must not fail an OCR request.
     }
   }
 
-  /** Per-job prices for transports that report usage with only provider/model. */
   configureUsagePricing(config: UsagePricingConfig): void {
     this.usagePricing = {
       provider: config.provider,
@@ -357,32 +274,17 @@ export class ProviderExecutionContext {
     return this.costLimitDenied;
   }
 
-  /**
-   * True once a capped, paid response arrived with no usage (see
-   * {@link recordUsage}), or an earlier run left the spend unknown (see
-   * {@link setPriorUsageUnknown}).
-   */
   wasUsageUnknownUnderCostLimit(): boolean {
     return this.usageUnknownUnderCap || this.priorUsageUnknown;
   }
 
-  /** Compare against unrounded internal cost; public snapshots are display-rounded. */
   hasReachedCostLimit(): boolean {
     return this.maxCostUsd !== undefined
       && (this.wasUsageUnknownUnderCostLimit()
         || this.priorCostUsd + this.usage.estimatedCostUsd >= this.maxCostUsd);
   }
 
-  /**
-   * Record one completed response's usage. A response without usage telemetry
-   * is counted as unreported; under `--max-cost` with non-zero prices it also
-   * closes the gate, because spend can no longer be bounded. Free (zero-price)
-   * routes only lose their token totals.
-   */
-  recordUsage(
-    response: unknown,
-    config?: UsagePricingConfig,
-  ): void {
+  recordUsage(response: unknown, config?: UsagePricingConfig): void {
     const measurement = usageMeasurement(response);
     if (!measurement) {
       this.recordUnreportedUsage(config);
@@ -391,10 +293,19 @@ export class ProviderExecutionContext {
     this.accumulateUsage(measurement, config);
   }
 
-  private recordUnreportedUsage(config?: UsagePricingConfig): void {
+  recordUsageParts(responses: readonly unknown[], config?: UsagePricingConfig): void {
+    const combined = combineUsageMeasurements(responses);
+    if (!combined) {
+      this.recordUnreportedUsage(config);
+      return;
+    }
+    this.accumulateUsage(combined, config);
+  }
+
+  /** Record a completed or started-then-failed request that emitted no usage payload. */
+  recordUnreportedUsage(config?: UsagePricingConfig): void {
     this.usage.unreportedUsageRequests += 1;
     if (isPaidPricing(this.effectivePricing(config))) {
-      // Persisted by hosts so a resumed capped job knows its spend is unknown.
       this.usage.unmeteredPaidRequests += 1;
       if (this.maxCostUsd !== undefined) this.usageUnknownUnderCap = true;
     }
@@ -402,32 +313,14 @@ export class ProviderExecutionContext {
   }
 
   private effectivePricing(config?: UsagePricingConfig): UsagePricingConfig | undefined {
-    const contextPricing = this.usagePricing;
-    return config && contextPricing
-      && config.provider === contextPricing.provider && config.model === contextPricing.model
+    const ctx = this.usagePricing;
+    return config && ctx && config.provider === ctx.provider && config.model === ctx.model
       ? {
           ...config,
-          inputPricePerMillionUsd: config.inputPricePerMillionUsd ?? contextPricing.inputPricePerMillionUsd,
-          outputPricePerMillionUsd: config.outputPricePerMillionUsd ?? contextPricing.outputPricePerMillionUsd,
+          inputPricePerMillionUsd: config.inputPricePerMillionUsd ?? ctx.inputPricePerMillionUsd,
+          outputPricePerMillionUsd: config.outputPricePerMillionUsd ?? ctx.outputPricePerMillionUsd,
         }
-      : config ?? contextPricing;
-  }
-
-  /**
-   * Record one request whose only usage telemetry is split across multiple
-   * parts, such as Interactions `step_usage` values. The caller must prefer a
-   * request-level total when one is present so the same request is counted once.
-   */
-  recordUsageParts(
-    responses: readonly unknown[],
-    config?: UsagePricingConfig,
-  ): void {
-    const current = combineUsageMeasurements(responses);
-    if (!current) {
-      this.recordUnreportedUsage(config);
-      return;
-    }
-    this.accumulateUsage(current, config);
+      : config ?? ctx;
   }
 
   private accumulateUsage(measurement: UsageMeasurement, config?: UsagePricingConfig): void {
@@ -438,37 +331,28 @@ export class ProviderExecutionContext {
     this.usage.toolTokens += measurement.toolTokens;
     this.usage.cachedTokens += measurement.cachedTokens;
     this.usage.totalTokens += measurement.totalTokens;
-    const effectivePricing = this.effectivePricing(config);
-    const localEstimate = effectivePricing
+
+    const pricing = this.effectivePricing(config);
+    const localEstimate = pricing
       ? estimateProviderRequestCostUsd(
-        effectivePricing,
-        // Gemini bills tool-use tokens (URL context page content) as input but
-        // reports them apart from the prompt. OpenAI-style usage has none.
-        measurement.inputTokens + (measurement.usesOpenAITokenAccounting ? 0 : measurement.toolTokens),
-        measurement.outputTokens,
-        measurement.usesOpenAITokenAccounting ? 0 : measurement.thoughtTokens,
-        measurement.cachedTokens,
-      )
+          pricing,
+          measurement.inputTokens + (measurement.usesOpenAITokenAccounting ? 0 : measurement.toolTokens),
+          measurement.outputTokens,
+          measurement.usesOpenAITokenAccounting ? 0 : measurement.thoughtTokens,
+          measurement.cachedTokens,
+        )
       : 0;
-    const tokenActivity = measurement.inputTokens
-      + measurement.outputTokens
-      + measurement.thoughtTokens
-      + measurement.totalTokens;
+    const tokenActivity = measurement.inputTokens + measurement.outputTokens + measurement.thoughtTokens + measurement.totalTokens;
+
     if (measurement.exactCostExcludesUpstream) {
-      // OpenRouter BYOK without an upstream figure: the reported cost is the
-      // OpenRouter fee only, so add the local estimate of the provider charge.
       this.usage.estimatedCostUsd += (measurement.exactCost ?? 0) + localEstimate;
     } else if (measurement.exactCost !== undefined && measurement.exactCost > 0) {
-      // Non-zero provider cost is authoritative (OpenRouter-style billing).
       this.usage.estimatedCostUsd += measurement.exactCost;
     } else if (measurement.exactCost === 0 && tokenActivity > 0 && localEstimate > 0) {
-      // Zero cost with real token activity is often missing telemetry. Prefer a
-      // local estimate so --max-cost cannot fail open on paid routes.
       this.usage.estimatedCostUsd += localEstimate;
     } else if (measurement.exactCost !== undefined) {
-      // Truly free (zero tokens, or zero cost without a local price table).
       this.usage.estimatedCostUsd += measurement.exactCost;
-    } else if (effectivePricing) {
+    } else if (pricing) {
       this.usage.estimatedCostUsd += localEstimate;
     }
     this.notifyUsageListener();
@@ -476,39 +360,28 @@ export class ProviderExecutionContext {
 
   private assertRequestAllowed(signal?: AbortSignal, options: ProviderRequestSlotOptions = {}): void {
     if (signal?.aborted) throw abortReason(signal);
-    const maxCostUsd = this.maxCostUsd;
-    if (
-      !options.ignoreCostLimit
-      && maxCostUsd !== undefined
-      && this.hasReachedCostLimit()
-    ) {
+    if (!options.ignoreCostLimit && this.maxCostUsd !== undefined && this.hasReachedCostLimit()) {
       this.costLimitDenied = true;
-      throw new ProviderCostLimitError(maxCostUsd, this.wasUsageUnknownUnderCostLimit());
+      throw new ProviderCostLimitError(this.maxCostUsd, this.wasUsageUnknownUnderCostLimit());
     }
   }
 
-  async waitForRequestSlot(
-    signal?: AbortSignal,
-    options: ProviderRequestSlotOptions = {},
-  ): Promise<void> {
+  async waitForRequestSlot(signal?: AbortSignal, options: ProviderRequestSlotOptions = {}): Promise<void> {
     this.assertRequestAllowed(signal, options);
     if (this.intervalMs === 0) {
       this.attempts += 1;
       return;
     }
-
     let release: () => void = () => undefined;
     const previous = this.queue;
-    this.queue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    this.queue = new Promise<void>((resolve) => { release = resolve; });
     let acquired = false;
     try {
       await awaitWithAbort(previous, signal);
       acquired = true;
       this.assertRequestAllowed(signal, options);
       const delayMs = Math.max(0, this.previousRequestAt + this.intervalMs - Date.now());
-      await wait(delayMs, signal);
+      await waitAbortable(delayMs, signal);
       this.assertRequestAllowed(signal, options);
       this.previousRequestAt = Date.now();
       this.attempts += 1;
@@ -519,11 +392,50 @@ export class ProviderExecutionContext {
   }
 }
 
-/** Shared context for hosts and direct library consumers. */
-export const defaultProviderExecutionContext = new ProviderExecutionContext();
-
-export function createProviderExecutionContext(
-  policy: ProviderRequestPolicy = {},
-): ProviderExecutionContext {
+export function createProviderExecutionContext(policy: ProviderRequestPolicy = {}): ProviderExecutionContext {
   return new ProviderExecutionContext(policy);
+}
+
+export function isProviderCostLimitError(error: unknown): error is ProviderCostLimitError {
+  return error instanceof ProviderCostLimitError;
+}
+
+export async function waitForProviderRequestSlot(
+  signal: AbortSignal | undefined,
+  runtime: ProviderExecutionContext,
+  options: ProviderRequestSlotOptions = {},
+): Promise<void> {
+  await runtime.waitForRequestSlot(signal, options);
+}
+
+export function recordProviderUsage(
+  response: unknown,
+  config: UsagePricingConfig | undefined,
+  runtime: ProviderExecutionContext,
+): void {
+  runtime.recordUsage(response, config);
+}
+
+export function resetProviderUsage(runtime: ProviderExecutionContext): void {
+  runtime.resetUsage();
+}
+
+export function getProviderUsage(runtime: ProviderExecutionContext): ProviderUsageSnapshot {
+  return runtime.getUsage();
+}
+
+export function recordGeminiUsage(
+  response: unknown,
+  model: GeminiModel | undefined,
+  runtime: ProviderExecutionContext,
+): void {
+  runtime.recordUsage(response, model ? { provider: 'gemini', model } : undefined);
+}
+
+export function recordGeminiInteractionStepUsages(
+  responses: readonly unknown[],
+  model: GeminiModel | undefined,
+  runtime: ProviderExecutionContext,
+): void {
+  runtime.recordUsageParts(responses, model ? { provider: 'gemini', model } : undefined);
 }

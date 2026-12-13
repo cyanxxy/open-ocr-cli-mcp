@@ -247,17 +247,18 @@ describe('CLI batch status', () => {
     await writeFile(path.join(directory, 'batch-summary.json'), JSON.stringify(batchSummary([
       { status: 'succeeded' },
     ])));
-    // PID 1 is always alive; a mismatched start identity marks it as reused.
+    // PID 1 is always alive; a mismatched start identity in the current platform's scheme marks it as reused.
+    const pidOneStart = processStartIdentity(1);
     await writeFile(path.join(directory, '.open-ocr.lock'), JSON.stringify({
       version: 1,
       token: 'stale',
       pid: 1,
       hostname: hostname(),
       startedAt: '2026-07-15T00:00:00.000Z',
-      processStart: 'linux:not-this-boot:1',
+      processStart: pidOneStart?.startsWith('ps-utc:') ? 'ps-utc:1' : 'linux:not-this-boot:1',
     }));
     const report = await inspectBatchStatus('.', directory);
-    if (processStartIdentity(1) !== undefined) {
+    if (pidOneStart !== undefined) {
       expect(report.activeLock?.state).toBe('stale');
       expect(renderBatchStatus(report)).toContain('Status: interrupted (stale lock)');
     }

@@ -581,7 +581,7 @@ describe('agent protocols', () => {
     const capabilities = createOcrCapabilities('2.1.0');
     expect(capabilities.protocolVersion).toBe(2);
     expect(capabilities.supportedProtocolVersions).toEqual([2]);
-    expect(capabilities.inputKinds).toEqual(['path', 'stdin', 'url']);
+    expect(capabilities.inputKinds).toEqual(['path', 'stdin', 'base64', 'url']);
     expect(capabilities.exitCodes).toMatchObject({ incomplete: 1, invalid: 2 });
     expect(capabilities.deliveryModes).toEqual(['inline', 'reference']);
     expect(capabilities.features).toContain('typed-streaming-agent-progress');
@@ -726,7 +726,7 @@ describe('protocol validation messages', () => {
     });
     expect(message).toBe(
       'Invalid OCR request: '
-      + "inputs[0]: unknown field 'kind' — did you mean 'type'? (type must be one of: path, stdin, url)",
+      + "inputs[0]: unknown field 'kind' — did you mean 'type'? (type must be one of: path, stdin, base64, url)",
     );
     // Every oneOf branch fails at once; only one of them is worth reporting.
     expect(clauses).toHaveLength(1);
@@ -751,17 +751,17 @@ describe('protocol validation messages', () => {
       protocolVersion: 2,
       operation: 'extract',
       inputs: [{ type: 'file', path: 'invoice.jpg' }],
-    }).message).toBe('Invalid OCR request: inputs[0]: type must be one of: path, stdin, url');
+    }).message).toBe('Invalid OCR request: inputs[0]: type must be one of: path, stdin, base64, url');
     expect(rejection({
       protocolVersion: 2,
       operation: 'extract',
       inputs: [{ path: 'invoice.jpg' }],
     }).message).toBe(
-      "Invalid OCR request: inputs[0]: missing required field 'type' — must be one of: path, stdin, url",
+      "Invalid OCR request: inputs[0]: missing required field 'type' — must be one of: path, stdin, base64, url",
     );
     const declared = OCR_PROTOCOL_SCHEMAS.request.properties.inputs.items.oneOf
       .map((branch) => branch.properties.type.const);
-    expect(declared).toEqual(['path', 'stdin', 'url']);
+    expect(declared).toEqual(['path', 'stdin', 'base64', 'url']);
   });
 
   it('names the allowed values for a bad enum and the offending key for an unknown field', () => {
@@ -870,5 +870,17 @@ describe('request validation messages for many inputs', () => {
       ...request([{ type: 'path', path: 'a.pdf' }]),
       provider: { id: 'openrouter', model: 'x'.repeat(256) },
     }).provider?.model).toHaveLength(256);
+  });
+
+  it('rejects unsafe base64 filenames and oversized base64 payloads in the request schema', () => {
+    for (const badName of ['../x.png', '.hidden.png', 'dir/file.png', 'dir\\file.png']) {
+      expect(() => parseOcrJobRequest(request([
+        { type: 'base64', data: 'AA==', mimeType: 'image/png', name: badName },
+      ]))).toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }) as Error);
+    }
+    expect(() => parseOcrJobRequest(request([
+      { type: 'base64', data: 'A'.repeat(7_000_004), mimeType: 'image/png', name: 'huge.png' },
+    ]))).toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }) as Error);
+    expect(createOcrCapabilities('5.0.0').limits.inlineBase64Bytes).toBe(5 * 1024 * 1024);
   });
 });

@@ -12,8 +12,18 @@ vi.mock('./interactions', async () => {
   };
 });
 
-import { dedupeRequestedUrls, extractTextFromUrls } from './operations';
+import { createProviderExecutionContext } from '../providers/runtime';
+import { dedupeRequestedUrls, extractTextFromUrls as rawExtractTextFromUrls } from './operations';
 import * as interactionsModule from './interactions';
+import type { GeminiModel } from './types';
+
+const extractTextFromUrls = (
+  urls: string[],
+  apiKey: string,
+  analysisMode: 'individual' | 'combined' | 'comparison',
+  model: GeminiModel,
+  options?: Parameters<typeof rawExtractTextFromUrls>[8],
+) => rawExtractTextFromUrls(urls, apiKey, analysisMode, model, undefined, undefined, undefined, createProviderExecutionContext(), options);
 
 const mockRunModelInteraction = vi.mocked(interactionsModule.runModelInteraction);
 
@@ -472,6 +482,47 @@ describe('extractTextFromUrls', () => {
         'gemini-3.5-flash-lite',
       ),
     ).rejects.toThrow('Grounded URL retrieval is unavailable for this API key, model, or region.');
+  });
+
+  it('parses fenced JSON individual results even when trailing prose includes braces', async () => {
+    mockRunModelInteraction.mockResolvedValueOnce({
+      id: 'interaction-fenced',
+      status: 'completed',
+      steps: [
+        urlContextResult(['https://example.com']),
+        {
+          type: 'model_output',
+          content: [{
+            type: 'text',
+            text: '```json\n{"results":[{"url":"https://example.com","type":"webpage","content":"Clean body"}]}\n```\nNote: extra {braces} in prose.',
+          }],
+        },
+      ],
+    });
+    const result = await extractTextFromUrls(['https://example.com'], 'test-key', 'individual', 'gemini-3.8-flash');
+    expect(result.results).toEqual([{ url: 'https://example.com', type: 'webpage', title: undefined, content: 'Clean body' }]);
+  });
+
+  it('supports custom JSON schema and instructions for grounded URL extraction', async () => {
+    const schema = { type: 'object', required: ['title'], properties: { title: { type: 'string' } }, additionalProperties: false };
+    mockRunModelInteraction.mockResolvedValueOnce({
+      id: 'interaction-schema',
+      status: 'completed',
+      steps: [
+        urlContextResult(['https://example.com']),
+        { type: 'model_output', content: [{ type: 'text', text: '{"title":"Docs"}' }] },
+      ],
+    });
+    const result = await extractTextFromUrls(
+      ['https://example.com'], 'test-key', 'individual', 'gemini-3.8-flash',
+      { responseJsonSchema: schema, instructions: 'Extract the page title.', maxTokens: 2048 },
+    );
+    expect(result.structuredData).toEqual({ title: 'Docs' });
+    expect(mockRunModelInteraction).toHaveBeenCalledWith(expect.objectContaining({
+      responseSchema: schema,
+      responseMimeType: 'application/json',
+      input: expect.stringContaining('Extract the page title.') as unknown,
+    }));
   });
 });
 

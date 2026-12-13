@@ -12,6 +12,7 @@ import {
   providerTokenPrice,
   resolveProviderBaseUrl,
 } from './registry';
+import { createProviderExecutionContext } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
 
 describe('provider registry routing', () => {
@@ -280,11 +281,20 @@ describe('provider catalog facts (re-verified 2026-11-01)', () => {
       apiKeyEnv: 'OPENROUTER_API_KEY',
       model: 'google/gemini-3.8-flash',
       baseUrl: 'https://openrouter.ai/api/v1',
+      runtime: createProviderExecutionContext(),
     } satisfies ProviderRuntimeConfig);
     expect(headers).toMatchObject({
       'HTTP-Referer': 'https://github.com/cyanxxy/open-ocr-cli-mcp',
       'X-OpenRouter-Title': 'Open OCR CLI & MCP',
     });
     expect(headers).not.toHaveProperty('X-Title');
+  });
+
+  it('never reads Object.prototype properties during price or reasoning lookup', () => {
+    for (const protoKey of ['constructor', 'toString', '__proto__', 'valueOf']) {
+      expect(providerTokenPrice({ provider: 'openrouter', model: protoKey }, 1_000)).toBeUndefined();
+      expect(estimateProviderRequestCostUsd({ provider: 'openrouter', model: protoKey }, 1_000, 1_000, 0)).toBe(0);
+      expect(knownModelThinkingLevels('openrouter', protoKey)).toBeUndefined();
+    }
   });
 });

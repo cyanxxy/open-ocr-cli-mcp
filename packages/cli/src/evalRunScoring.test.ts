@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ProviderRuntimeConfig } from '@open-ocr/engine/providers';
+import { createProviderExecutionContext, type ProviderRuntimeConfig } from '@open-ocr/engine/providers';
 import { validateEvalCase } from '@open-ocr/engine/evals';
 import { runEvalCase } from '../../../evals/run';
 
@@ -32,6 +32,7 @@ const config: ProviderRuntimeConfig = {
   provider: 'gemini', gateway: 'direct', model: 'gemini-3.8-flash',
   apiKey: 'test-key', apiKeyEnv: 'TEST_KEY',
   baseUrl: 'https://generativelanguage.googleapis.com',
+  runtime: createProviderExecutionContext(),
 };
 
 beforeEach(() => {

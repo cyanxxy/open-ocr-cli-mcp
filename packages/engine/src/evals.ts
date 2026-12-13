@@ -1,12 +1,7 @@
-import {
-  scoreFields,
-  scoreOcrText,
-  scoreTableCells,
-  type EvalMetricName,
-  type EvalMetricScores,
-} from './evalMetrics';
+import { scoreFields, scoreOcrText, scoreTableCells, type EvalMetricName, type EvalMetricScores } from './evalMetrics';
 import { scoreOcrUnitTests, type OcrUnitTest } from './evalUnitTests';
 import type { PresetRunResult } from './gemini/types';
+import { isRecord } from './shared';
 
 export type EvalMode = 'simple' | 'template' | 'agentic';
 export type EvalSuiteName = 'canary' | 'full' | 'benchmark';
@@ -26,7 +21,6 @@ export type EvalAssertion =
 export interface EvalReference {
   textPath?: string;
   jsonPath?: string;
-  /** JSON array of olmOCR-style pass/fail checks scored as `unit_test_pass_rate`. */
   unitTestsPath?: string;
   referenceFieldsPath?: string;
   predictedFieldsPath?: string;
@@ -46,10 +40,7 @@ export interface EvalCase {
   mode: EvalMode;
   inputPath: string;
   presetId?: string;
-  agentConfig?: {
-    maxIterations?: number;
-    confidenceThreshold?: number;
-  };
+  agentConfig?: { maxIterations?: number; confidenceThreshold?: number };
   reference?: EvalReference;
   expectedAssertions: EvalAssertion[];
   tags: string[];
@@ -129,16 +120,6 @@ export interface EvalCaseResult {
 export interface EvalRunOutput {
   markdown: string;
   csv?: string;
-  /**
-   * The run's structured payload, shaped by whichever mode produced it.
-   *
-   * Deliberately `unknown`: every consumer reads it through `getValueAtPath`,
-   * which already takes `unknown` and validates as it walks. Declaring
-   * `Record<string, unknown>` promised an index signature that neither
-   * `ExtractedContent` nor a preset result actually has, so each producer had to
-   * launder its value through `as unknown as` — an unchecked assertion in
-   * exchange for a guarantee nothing consumed.
-   */
   json?: unknown;
 }
 
@@ -146,84 +127,41 @@ export interface EvalSuiteConfig {
   suiteAssertions?: Array<Extract<EvalAssertion, { type: 'overall_score_min' }>>;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const EVAL_METRICS = new Set<string>([
+  'cer', 'normalized_cer', 'wer', 'normalized_edit_similarity', 'text_coverage', 'unsupported_text_rate',
+  'field_precision', 'field_recall', 'field_f1', 'critical_field_exact_match', 'table_cell_f1', 'unit_test_pass_rate',
+]);
 
-type PathLookup =
-  | { found: true; value: unknown }
-  | { found: false; value: undefined };
-
-function normalizeEvalMode(mode: unknown): EvalMode | null {
-  if (mode === 'simple' || mode === 'template' || mode === 'agentic') return mode;
-  return null;
-}
-
-function isEvalMetricName(value: unknown): value is EvalMetricName {
-  return typeof value === 'string' && [
-    'cer',
-    'normalized_cer',
-    'wer',
-    'normalized_edit_similarity',
-    'text_coverage',
-    'unsupported_text_rate',
-    'field_precision',
-    'field_recall',
-    'field_f1',
-    'critical_field_exact_match',
-    'table_cell_f1',
-    'unit_test_pass_rate',
-  ].includes(value);
-}
-
-function isAllowedAssertion(assertion: unknown): assertion is EvalAssertion {
-  if (!isRecord(assertion) || typeof assertion.type !== 'string') return false;
-
-  switch (assertion.type) {
+function isAllowedAssertion(a: unknown): a is EvalAssertion {
+  if (!isRecord(a) || typeof a.type !== 'string') return false;
+  switch (a.type) {
     case 'contains':
-    case 'not_contains':
-      return (assertion.target === 'markdown' || assertion.target === 'csv') && typeof assertion.value === 'string';
-    case 'json_field_equals':
-      return typeof assertion.path === 'string' && 'expected' in assertion;
-    case 'json_field_exists':
-      return typeof assertion.path === 'string';
-    case 'json_field_number_min':
-      return typeof assertion.path === 'string' && typeof assertion.min === 'number';
-    case 'table_min_rows':
-      return typeof assertion.minRows === 'number' && (assertion.path === undefined || typeof assertion.path === 'string');
+    case 'not_contains': return (a.target === 'markdown' || a.target === 'csv') && typeof a.value === 'string';
+    case 'json_field_equals': return typeof a.path === 'string' && 'expected' in a;
+    case 'json_field_exists': return typeof a.path === 'string';
+    case 'json_field_number_min': return typeof a.path === 'string' && typeof a.min === 'number';
+    case 'table_min_rows': return typeof a.minRows === 'number' && (a.path === undefined || typeof a.path === 'string');
     case 'metric_min':
-    case 'metric_max':
-      return isEvalMetricName(assertion.metric) && typeof assertion.value === 'number';
+    case 'metric_max': return typeof a.metric === 'string' && EVAL_METRICS.has(a.metric) && typeof a.value === 'number';
     case 'pass_rate_weight':
-    case 'overall_score_min':
-      return typeof assertion.value === 'number';
-    default:
-      return false;
+    case 'overall_score_min': return typeof a.value === 'number';
+    default: return false;
   }
 }
+
+const REFERENCE_STRING_KEYS = [
+  'textPath', 'jsonPath', 'unitTestsPath', 'referenceFieldsPath', 'predictedFieldsPath', 'referenceRowsPath', 'predictedRowsPath',
+] as const;
 
 function validateReference(value: unknown, caseId: string): EvalReference | undefined {
   if (value == null) return undefined;
   if (!isRecord(value)) throw new Error(`Eval case "${caseId}" reference must be an object.`);
-
-  const stringKeys = [
-    'textPath',
-    'jsonPath',
-    'unitTestsPath',
-    'referenceFieldsPath',
-    'predictedFieldsPath',
-    'referenceRowsPath',
-    'predictedRowsPath',
-  ] as const;
-  for (const key of stringKeys) {
-    if (value[key] != null && typeof value[key] !== 'string') {
-      throw new Error(`Eval case "${caseId}" reference.${key} must be a string.`);
-    }
+  for (const key of REFERENCE_STRING_KEYS) {
+    if (value[key] != null && typeof value[key] !== 'string') throw new Error(`Eval case "${caseId}" reference.${key} must be a string.`);
   }
-  if (value.criticalFields != null && (!Array.isArray(value.criticalFields) || !value.criticalFields.every((entry) => typeof entry === 'string'))) {
+  if (value.criticalFields != null && (!Array.isArray(value.criticalFields) || !value.criticalFields.every((e) => typeof e === 'string'))) {
     throw new Error(`Eval case "${caseId}" reference.criticalFields must contain strings.`);
   }
-
   return {
     textPath: typeof value.textPath === 'string' ? value.textPath : undefined,
     jsonPath: typeof value.jsonPath === 'string' ? value.jsonPath : undefined,
@@ -232,23 +170,19 @@ function validateReference(value: unknown, caseId: string): EvalReference | unde
     predictedFieldsPath: typeof value.predictedFieldsPath === 'string' ? value.predictedFieldsPath : undefined,
     referenceRowsPath: typeof value.referenceRowsPath === 'string' ? value.referenceRowsPath : undefined,
     predictedRowsPath: typeof value.predictedRowsPath === 'string' ? value.predictedRowsPath : undefined,
-    criticalFields: Array.isArray(value.criticalFields)
-      ? value.criticalFields.filter((entry): entry is string => typeof entry === 'string')
-      : undefined,
+    criticalFields: Array.isArray(value.criticalFields) ? value.criticalFields.filter((e): e is string => typeof e === 'string') : undefined,
   };
 }
 
 export function validateEvalCase(input: unknown): EvalCase {
   if (!isRecord(input)) throw new Error('Eval case must be an object.');
   if (typeof input.id !== 'string' || !input.id.trim()) throw new Error('Eval case id is required.');
-
-  const mode = normalizeEvalMode(input.mode);
+  const mode = input.mode === 'simple' || input.mode === 'template' || input.mode === 'agentic' ? input.mode : null;
   if (!mode) throw new Error(`Eval case "${input.id}" must use mode "simple", "template", or "agentic".`);
   if (typeof input.inputPath !== 'string' || !input.inputPath.trim()) throw new Error(`Eval case "${input.id}" is missing inputPath.`);
   if (mode === 'template' && (typeof input.presetId !== 'string' || !input.presetId.trim())) {
     throw new Error(`Template eval case "${input.id}" must provide presetId.`);
   }
-
   if (mode === 'agentic' && input.agentConfig != null) {
     if (!isRecord(input.agentConfig)) throw new Error(`Agentic eval case "${input.id}" must use an object for agentConfig.`);
     const { maxIterations, confidenceThreshold } = input.agentConfig;
@@ -259,30 +193,26 @@ export function validateEvalCase(input: unknown): EvalCase {
       throw new Error(`Agentic eval case "${input.id}" must use a 0-1 number for agentConfig.confidenceThreshold.`);
     }
   }
-
   if (!Array.isArray(input.expectedAssertions) || input.expectedAssertions.length === 0) {
     throw new Error(`Eval case "${input.id}" must include at least one assertion.`);
   }
   if (!input.expectedAssertions.every(isAllowedAssertion)) throw new Error(`Eval case "${input.id}" includes an invalid assertion.`);
-  if (!Array.isArray(input.tags) || !input.tags.every((tag) => typeof tag === 'string')) {
+  if (!Array.isArray(input.tags) || !input.tags.every((t) => typeof t === 'string')) {
     throw new Error(`Eval case "${input.id}" must provide string tags.`);
   }
   const suitesInput = input.suites ?? ['canary', 'full'];
-  if (!Array.isArray(suitesInput) || !suitesInput.every((suite) => suite === 'canary' || suite === 'full' || suite === 'benchmark')) {
+  if (!Array.isArray(suitesInput) || !suitesInput.every((s) => s === 'canary' || s === 'full' || s === 'benchmark')) {
     throw new Error(`Eval case "${input.id}" includes an invalid suite.`);
   }
-
   return {
     id: input.id,
     mode,
     inputPath: input.inputPath,
     presetId: typeof input.presetId === 'string' ? input.presetId : undefined,
-    agentConfig: isRecord(input.agentConfig)
-      ? {
-          maxIterations: typeof input.agentConfig.maxIterations === 'number' ? input.agentConfig.maxIterations : undefined,
-          confidenceThreshold: typeof input.agentConfig.confidenceThreshold === 'number' ? input.agentConfig.confidenceThreshold : undefined,
-        }
-      : undefined,
+    agentConfig: isRecord(input.agentConfig) ? {
+      maxIterations: typeof input.agentConfig.maxIterations === 'number' ? input.agentConfig.maxIterations : undefined,
+      confidenceThreshold: typeof input.agentConfig.confidenceThreshold === 'number' ? input.agentConfig.confidenceThreshold : undefined,
+    } : undefined,
     reference: validateReference(input.reference, input.id),
     expectedAssertions: input.expectedAssertions,
     tags: input.tags,
@@ -293,77 +223,53 @@ export function validateEvalCase(input: unknown): EvalCase {
 export function validateEvalSuiteConfig(input: unknown): EvalSuiteConfig {
   if (input == null) return {};
   if (!isRecord(input)) throw new Error('Eval suite config must be an object.');
-  const suiteAssertions = input.suiteAssertions;
-  if (suiteAssertions == null) return {};
-  if (!Array.isArray(suiteAssertions) || !suiteAssertions.every(isAllowedAssertion)) {
+  if (input.suiteAssertions == null) return {};
+  if (!Array.isArray(input.suiteAssertions) || !input.suiteAssertions.every(isAllowedAssertion)) {
     throw new Error('Eval suite config contains invalid suiteAssertions.');
   }
   return {
-    suiteAssertions: suiteAssertions.filter(
-      (assertion): assertion is Extract<EvalAssertion, { type: 'overall_score_min' }> => assertion.type === 'overall_score_min',
+    suiteAssertions: input.suiteAssertions.filter(
+      (a): a is Extract<EvalAssertion, { type: 'overall_score_min' }> => a.type === 'overall_score_min',
     ),
   };
 }
 
 export function getEvalCaseWeight(evalCase: EvalCase): number {
   return evalCase.expectedAssertions.find(
-    (assertion): assertion is Extract<EvalAssertion, { type: 'pass_rate_weight' }> => assertion.type === 'pass_rate_weight',
+    (a): a is Extract<EvalAssertion, { type: 'pass_rate_weight' }> => a.type === 'pass_rate_weight',
   )?.value ?? 1;
 }
 
-export function getValueAtPath(input: unknown, path: string): PathLookup {
+export function getValueAtPath(input: unknown, path: string): { found: true; value: unknown } | { found: false; value: undefined } {
   if (!path) return { found: true, value: input };
-  let current: unknown = input;
-  for (const segment of path.split('.')) {
-    if (Array.isArray(current)) {
-      const index = Number(segment);
-      if (!Number.isInteger(index) || index < 0 || index >= current.length) return { found: false, value: undefined };
-      current = current[index];
-    } else if (isRecord(current) && segment in current) {
-      current = current[segment];
+  let cur: unknown = input;
+  for (const seg of path.split('.')) {
+    if (Array.isArray(cur)) {
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return { found: false, value: undefined };
+      cur = cur[idx];
+    } else if (isRecord(cur) && seg in cur) {
+      cur = cur[seg];
     } else {
       return { found: false, value: undefined };
     }
   }
-  return { found: true, value: current };
+  return { found: true, value: cur };
 }
 
-function formatAssertionFailure(assertion: EvalAssertion): string {
-  switch (assertion.type) {
-    case 'contains': return `Expected ${assertion.target} to contain "${assertion.value}".`;
-    case 'not_contains': return `Expected ${assertion.target} to omit "${assertion.value}".`;
-    case 'json_field_equals': return `Expected JSON path "${assertion.path}" to equal ${JSON.stringify(assertion.expected)}.`;
-    case 'json_field_exists': return `Expected JSON path "${assertion.path}" to exist.`;
-    case 'json_field_number_min': return `Expected JSON path "${assertion.path}" to be at least ${assertion.min}.`;
-    case 'table_min_rows': return `Expected table at "${assertion.path ?? 'rows'}" to have at least ${assertion.minRows} rows.`;
-    case 'metric_min': return `Expected metric "${assertion.metric}" to be at least ${assertion.value}.`;
-    case 'metric_max': return `Expected metric "${assertion.metric}" to be at most ${assertion.value}.`;
-    case 'overall_score_min': return `Expected overall weighted score to be at least ${assertion.value}.`;
+function formatAssertionFailure(a: EvalAssertion): string {
+  switch (a.type) {
+    case 'contains': return `Expected ${a.target} to contain "${a.value}".`;
+    case 'not_contains': return `Expected ${a.target} to omit "${a.value}".`;
+    case 'json_field_equals': return `Expected JSON path "${a.path}" to equal ${JSON.stringify(a.expected)}.`;
+    case 'json_field_exists': return `Expected JSON path "${a.path}" to exist.`;
+    case 'json_field_number_min': return `Expected JSON path "${a.path}" to be at least ${a.min}.`;
+    case 'table_min_rows': return `Expected table at "${a.path ?? 'rows'}" to have at least ${a.minRows} rows.`;
+    case 'metric_min': return `Expected metric "${a.metric}" to be at least ${a.value}.`;
+    case 'metric_max': return `Expected metric "${a.metric}" to be at most ${a.value}.`;
+    case 'overall_score_min': return `Expected overall weighted score to be at least ${a.value}.`;
     case 'pass_rate_weight': return '';
   }
-}
-
-function computeMetrics(evalCase: EvalCase, output: EvalRunOutput, groundTruth?: EvalGroundTruth): EvalMetricScores {
-  const metrics: EvalMetricScores = {};
-  if (typeof groundTruth?.text === 'string') Object.assign(metrics, scoreOcrText(groundTruth.text, output.markdown));
-  if (groundTruth?.unitTests?.length) {
-    metrics.unit_test_pass_rate = scoreOcrUnitTests(groundTruth.unitTests, output.markdown).passRate;
-  }
-
-  if (groundTruth?.json && evalCase.reference?.jsonPath) {
-    const referenceFields = getValueAtPath(groundTruth.json, evalCase.reference.referenceFieldsPath ?? 'fields');
-    const predictedFields = getValueAtPath(output.json, evalCase.reference.predictedFieldsPath ?? 'fields');
-    if (referenceFields.found && predictedFields.found) {
-      Object.assign(metrics, scoreFields(referenceFields.value, predictedFields.value, {
-        criticalFields: evalCase.reference.criticalFields,
-      }));
-    }
-
-    const referenceRows = getValueAtPath(groundTruth.json, evalCase.reference.referenceRowsPath ?? 'rows');
-    const predictedRows = getValueAtPath(output.json, evalCase.reference.predictedRowsPath ?? 'rows');
-    if (referenceRows.found && predictedRows.found) Object.assign(metrics, scoreTableCells(referenceRows.value, predictedRows.value));
-  }
-  return metrics;
 }
 
 export function evaluateEvalCase(
@@ -372,110 +278,86 @@ export function evaluateEvalCase(
   groundTruth?: EvalGroundTruth,
   execution?: EvalExecutionMetadata,
 ): EvalCaseResult {
-  const failures: string[] = [];
-  const metrics = computeMetrics(evalCase, output, groundTruth);
-
-  for (const assertion of evalCase.expectedAssertions) {
-    switch (assertion.type) {
-      case 'contains':
-        if (!(output[assertion.target] || '').includes(assertion.value)) failures.push(formatAssertionFailure(assertion));
-        break;
-      case 'not_contains':
-        if ((output[assertion.target] || '').includes(assertion.value)) failures.push(formatAssertionFailure(assertion));
-        break;
-      case 'json_field_equals': {
-        const resolved = getValueAtPath(output.json, assertion.path);
-        if (!resolved.found || resolved.value !== assertion.expected) failures.push(formatAssertionFailure(assertion));
-        break;
-      }
-      case 'json_field_exists': {
-        const resolved = getValueAtPath(output.json, assertion.path);
-        if (!resolved.found || resolved.value === null || resolved.value === '') failures.push(formatAssertionFailure(assertion));
-        break;
-      }
-      case 'json_field_number_min': {
-        const resolved = getValueAtPath(output.json, assertion.path);
-        if (!resolved.found || typeof resolved.value !== 'number' || resolved.value < assertion.min) failures.push(formatAssertionFailure(assertion));
-        break;
-      }
-      case 'table_min_rows': {
-        const resolved = getValueAtPath(output.json, assertion.path ?? 'rows');
-        if (!resolved.found || !Array.isArray(resolved.value) || resolved.value.length < assertion.minRows) failures.push(formatAssertionFailure(assertion));
-        break;
-      }
-      case 'metric_min':
-        if (metrics[assertion.metric] == null || (metrics[assertion.metric] ?? 0) < assertion.value) failures.push(formatAssertionFailure(assertion));
-        break;
-      case 'metric_max':
-        if (metrics[assertion.metric] == null || (metrics[assertion.metric] ?? Number.POSITIVE_INFINITY) > assertion.value) failures.push(formatAssertionFailure(assertion));
-        break;
-      case 'pass_rate_weight':
-      case 'overall_score_min':
-        break;
-    }
+  const metrics: EvalMetricScores = {};
+  if (typeof groundTruth?.text === 'string') Object.assign(metrics, scoreOcrText(groundTruth.text, output.markdown));
+  if (groundTruth?.unitTests?.length) metrics.unit_test_pass_rate = scoreOcrUnitTests(groundTruth.unitTests, output.markdown).passRate;
+  if (groundTruth?.json && evalCase.reference?.jsonPath) {
+    const refF = getValueAtPath(groundTruth.json, evalCase.reference.referenceFieldsPath ?? 'fields');
+    const predF = getValueAtPath(output.json, evalCase.reference.predictedFieldsPath ?? 'fields');
+    if (refF.found && predF.found) Object.assign(metrics, scoreFields(refF.value, predF.value, { criticalFields: evalCase.reference.criticalFields }));
+    const refR = getValueAtPath(groundTruth.json, evalCase.reference.referenceRowsPath ?? 'rows');
+    const predR = getValueAtPath(output.json, evalCase.reference.predictedRowsPath ?? 'rows');
+    if (refR.found && predR.found) Object.assign(metrics, scoreTableCells(refR.value, predR.value));
   }
 
+  const failures: string[] = [];
+  for (const a of evalCase.expectedAssertions) {
+    let failed = false;
+    if (a.type === 'contains') failed = !(output[a.target] || '').includes(a.value);
+    else if (a.type === 'not_contains') failed = (output[a.target] || '').includes(a.value);
+    else if (a.type === 'json_field_equals') { const r = getValueAtPath(output.json, a.path); failed = !r.found || r.value !== a.expected; }
+    else if (a.type === 'json_field_exists') { const r = getValueAtPath(output.json, a.path); failed = !r.found || r.value === null || r.value === ''; }
+    else if (a.type === 'json_field_number_min') { const r = getValueAtPath(output.json, a.path); failed = !r.found || typeof r.value !== 'number' || r.value < a.min; }
+    else if (a.type === 'table_min_rows') { const r = getValueAtPath(output.json, a.path ?? 'rows'); failed = !r.found || !Array.isArray(r.value) || r.value.length < a.minRows; }
+    else if (a.type === 'metric_min') failed = metrics[a.metric] == null || (metrics[a.metric] ?? 0) < a.value;
+    else if (a.type === 'metric_max') failed = metrics[a.metric] == null || (metrics[a.metric] ?? Number.POSITIVE_INFINITY) > a.value;
+    if (failed) failures.push(formatAssertionFailure(a));
+  }
   if (execution?.runtimeError) failures.push(`Eval runner error: ${execution.runtimeError}`);
-  return {
-    id: evalCase.id,
-    passed: failures.length === 0,
-    weight: getEvalCaseWeight(evalCase),
-    failedAssertions: failures,
-    mode: evalCase.mode,
-    tags: evalCase.tags,
-    metrics,
-    execution,
-  };
-}
 
-function averageMetrics(results: EvalCaseResult[]): EvalMetricScores {
-  return Object.fromEntries(Object.entries(metricStatistics(results)).map(([name, statistics]) => [name, statistics?.mean]));
+  return {
+    id: evalCase.id, passed: failures.length === 0, weight: getEvalCaseWeight(evalCase),
+    failedAssertions: failures, mode: evalCase.mode, tags: evalCase.tags, metrics, execution,
+  };
 }
 
 function metricStatistics(results: EvalCaseResult[]): Partial<Record<EvalMetricName, EvalMetricStatistics>> {
   const values = new Map<EvalMetricName, number[]>();
-  for (const result of results) {
-    for (const [name, value] of Object.entries(result.metrics ?? {}) as Array<[EvalMetricName, number]>) {
-      const entries = values.get(name) ?? [];
+  for (const r of results) {
+    for (const [name, value] of Object.entries(r.metrics ?? {}) as Array<[EvalMetricName, number]>) {
+      let entries = values.get(name);
+      if (!entries) { entries = []; values.set(name, entries); }
       entries.push(value);
-      values.set(name, entries);
     }
   }
   return Object.fromEntries([...values].map(([name, entries]) => {
-    const mean = entries.reduce((sum, value) => sum + value, 0) / entries.length;
-    const variance = entries.reduce((sum, value) => sum + ((value - mean) ** 2), 0) / entries.length;
-    return [name, {
-      mean,
-      min: Math.min(...entries),
-      max: Math.max(...entries),
-      standardDeviation: Math.sqrt(variance),
-      samples: entries.length,
-    }];
+    const mean = entries.reduce((s, v) => s + v, 0) / entries.length;
+    const variance = entries.reduce((s, v) => s + (v - mean) ** 2, 0) / entries.length;
+    return [name, { mean, min: Math.min(...entries), max: Math.max(...entries), standardDeviation: Math.sqrt(variance), samples: entries.length }];
   }));
 }
 
+const averageMetrics = (results: EvalCaseResult[]): EvalMetricScores =>
+  Object.fromEntries(Object.entries(metricStatistics(results)).map(([name, stat]) => [name, stat?.mean]));
+
 function buildBreakdown(results: EvalCaseResult[]): EvalBreakdown {
-  const passCount = results.filter((result) => result.passed).length;
-  const durations = results.map((result) => result.execution?.durationMs).filter((value): value is number => typeof value === 'number');
-  const totalTokens = results.map((result) => result.execution?.totalTokens).filter((value): value is number => typeof value === 'number');
-  const costs = results.map((result) => result.execution?.estimatedCostUsd).filter((value): value is number => typeof value === 'number');
+  const passCount = results.filter((r) => r.passed).length;
+  const nums = (pick: (r: EvalCaseResult) => number | undefined): number[] =>
+    results.map(pick).filter((v): v is number => typeof v === 'number');
+  const durations = nums((r) => r.execution?.durationMs);
+  const tokens = nums((r) => r.execution?.totalTokens);
+  const costs = nums((r) => r.execution?.estimatedCostUsd);
   return {
     totalCases: results.length,
     passCount,
     passRate: results.length === 0 ? 0 : passCount / results.length,
     metrics: averageMetrics(results),
-    averageDurationMs: durations.length === 0 ? undefined : durations.reduce((sum, value) => sum + value, 0) / durations.length,
-    averageTotalTokens: totalTokens.length === 0 ? undefined : totalTokens.reduce((sum, value) => sum + value, 0) / totalTokens.length,
-    totalEstimatedCostUsd: costs.length === 0 ? undefined : costs.reduce((sum, value) => sum + value, 0),
+    averageDurationMs: durations.length ? durations.reduce((s, v) => s + v, 0) / durations.length : undefined,
+    averageTotalTokens: tokens.length ? tokens.reduce((s, v) => s + v, 0) / tokens.length : undefined,
+    totalEstimatedCostUsd: costs.length ? costs.reduce((s, v) => s + v, 0) : undefined,
   };
 }
 
-function groupBreakdowns(results: EvalCaseResult[], keys: (result: EvalCaseResult) => string[]): Record<string, EvalBreakdown> {
+function groupBreakdowns(results: EvalCaseResult[], keys: (r: EvalCaseResult) => string[]): Record<string, EvalBreakdown> {
   const groups = new Map<string, EvalCaseResult[]>();
   for (const result of results) {
-    for (const key of keys(result)) groups.set(key, [...(groups.get(key) ?? []), result]);
+    for (const key of keys(result)) {
+      let bucket = groups.get(key);
+      if (!bucket) { bucket = []; groups.set(key, bucket); }
+      bucket.push(result);
+    }
   }
-  return Object.fromEntries([...groups].sort(([left], [right]) => left.localeCompare(right)).map(([key, entries]) => [key, buildBreakdown(entries)]));
+  return Object.fromEntries([...groups].sort(([l], [r]) => l.localeCompare(r)).map(([k, list]) => [k, buildBreakdown(list)]));
 }
 
 export function buildEvalSummary(
@@ -484,37 +366,32 @@ export function buildEvalSummary(
   suiteConfig: EvalSuiteConfig = {},
   suite?: EvalSuiteName,
 ): EvalRunSummary {
-  const totalWeight = caseResults.reduce((sum, result) => sum + result.weight, 0);
-  const passingWeight = caseResults.reduce((sum, result) => sum + (result.passed ? result.weight : 0), 0);
-  const passCount = caseResults.filter((result) => result.passed).length;
+  const totalWeight = caseResults.reduce((s, r) => s + r.weight, 0);
+  const passingWeight = caseResults.reduce((s, r) => s + (r.passed ? r.weight : 0), 0);
+  const passCount = caseResults.filter((r) => r.passed).length;
   const weightedScore = totalWeight > 0 ? passingWeight / totalWeight : (caseResults.length === 0 ? 0 : passCount / caseResults.length);
-  const failures = caseResults.filter((result) => !result.passed).map((result) => ({
-    id: result.id,
-    message: `Case ${result.id} failed ${result.failedAssertions.length} assertion(s).`,
-    failedAssertions: result.failedAssertions,
-    runtimeError: result.execution?.runtimeError,
+  const failures = caseResults.filter((r) => !r.passed).map((r) => ({
+    id: r.id,
+    message: `Case ${r.id} failed ${r.failedAssertions.length} assertion(s).`,
+    failedAssertions: r.failedAssertions,
+    runtimeError: r.execution?.runtimeError,
   }));
   const notes: string[] = [];
-  const threshold = suiteConfig.suiteAssertions?.find((assertion) => assertion.type === 'overall_score_min');
+  const threshold = suiteConfig.suiteAssertions?.find((a) => a.type === 'overall_score_min');
   let status: EvalRunSummary['status'] = failures.length > 0 ? 'failed' : 'success';
   if (threshold && weightedScore < threshold.value) {
     status = 'failed';
     notes.push(`Weighted score ${weightedScore.toFixed(2)} is below required threshold ${threshold.value.toFixed(2)}.`);
   }
-
   return {
-    model,
-    suite,
-    totalCases: caseResults.length,
-    passCount,
+    model, suite, totalCases: caseResults.length, passCount,
     passRate: caseResults.length === 0 ? 0 : passCount / caseResults.length,
     weightedScore,
     metrics: averageMetrics(caseResults),
     metricStatistics: metricStatistics(caseResults),
-    modeBreakdown: groupBreakdowns(caseResults, (result) => [result.mode ?? 'unknown']),
-    tagBreakdown: groupBreakdowns(caseResults, (result) => result.tags ?? []),
-    caseResults,
-    failures,
+    modeBreakdown: groupBreakdowns(caseResults, (r) => [r.mode ?? 'unknown']),
+    tagBreakdown: groupBreakdowns(caseResults, (r) => r.tags ?? []),
+    caseResults, failures,
     runAt: new Date().toISOString(),
     status,
     notes: notes.length > 0 ? notes : undefined,
@@ -522,59 +399,51 @@ export function buildEvalSummary(
 }
 
 const PERCENT_METRICS = new Set<EvalMetricName>([
-  'normalized_edit_similarity', 'text_coverage', 'field_precision', 'field_recall', 'field_f1', 'critical_field_exact_match', 'table_cell_f1',
-  'unit_test_pass_rate',
+  'normalized_edit_similarity', 'text_coverage', 'field_precision', 'field_recall',
+  'field_f1', 'critical_field_exact_match', 'table_cell_f1', 'unit_test_pass_rate',
 ]);
 
-function formatMetric(name: EvalMetricName, value: number): string {
-  return PERCENT_METRICS.has(name) ? `${(value * 100).toFixed(1)}%` : value.toFixed(3);
-}
-
-function renderMetricTable(
-  metrics: EvalMetricScores | undefined,
-  statistics?: Partial<Record<EvalMetricName, EvalMetricStatistics>>,
-): string[] {
-  const entries = Object.entries(metrics ?? {}) as Array<[EvalMetricName, number]>;
-  if (entries.length === 0) return ['- No ground-truth metrics were available.', ''];
-  return [
-    '| Metric | Mean | Min | Max | Std dev | Samples |',
-    '| --- | ---: | ---: | ---: | ---: | ---: |',
-    ...entries.map(([name, value]) => {
-      const stat = statistics?.[name];
-      return `| ${name} | ${formatMetric(name, value)} | ${stat ? formatMetric(name, stat.min) : '-'} | ${stat ? formatMetric(name, stat.max) : '-'} | ${stat?.standardDeviation.toFixed(3) ?? '-'} | ${stat?.samples ?? '-'} |`;
-    }),
-    '',
-  ];
-}
+const formatMetric = (name: EvalMetricName, value: number): string =>
+  (PERCENT_METRICS.has(name) ? `${(value * 100).toFixed(1)}%` : value.toFixed(3));
 
 export function renderEvalSummaryMarkdown(summary: EvalRunSummary): string {
+  const metricEntries = Object.entries(summary.metrics ?? {}) as Array<[EvalMetricName, number]>;
+  const metricLines = metricEntries.length === 0
+    ? ['- No ground-truth metrics were available.', '']
+    : [
+        '| Metric | Mean | Min | Max | Std dev | Samples |',
+        '| --- | ---: | ---: | ---: | ---: | ---: |',
+        ...metricEntries.map(([name, val]) => {
+          const s = summary.metricStatistics?.[name];
+          return `| ${name} | ${formatMetric(name, val)} | ${s ? formatMetric(name, s.min) : '-'} | ${s ? formatMetric(name, s.max) : '-'} | ${s?.standardDeviation.toFixed(3) ?? '-'} | ${s?.samples ?? '-'} |`;
+        }),
+        '',
+      ];
   const lines = [
     '# AI Eval Report', '',
     ...(summary.provider ? [`- Provider: \`${summary.provider}\``] : []),
     ...(summary.gateway ? [`- Gateway: \`${summary.gateway}\``] : []),
-    `- Model: \`${summary.model}\``,
-    `- Suite: \`${summary.suite ?? 'full'}\``,
-    `- Run at: ${summary.runAt}`,
-    `- Status: ${summary.status ?? 'success'}`,
-    `- Total cases: ${summary.totalCases}`,
-    `- Passed: ${summary.passCount}`,
+    `- Model: \`${summary.model}\``, `- Suite: \`${summary.suite ?? 'full'}\``,
+    `- Run at: ${summary.runAt}`, `- Status: ${summary.status ?? 'success'}`,
+    `- Total cases: ${summary.totalCases}`, `- Passed: ${summary.passCount}`,
     `- Pass rate: ${(summary.passRate * 100).toFixed(1)}%`,
     `- Weighted assertion score: ${(summary.weightedScore * 100).toFixed(1)}%`,
-    '', '## Quality metrics', '', ...renderMetricTable(summary.metrics, summary.metricStatistics),
+    '', '## Quality metrics', '', ...metricLines,
     '## Mode breakdown', '',
     '| Mode | Cases | Pass rate | Normalized CER | Field F1 | Duration | Tokens | Est. cost |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-    ...Object.entries(summary.modeBreakdown ?? {}).map(([mode, result]) => `| ${mode} | ${result.totalCases} | ${(result.passRate * 100).toFixed(1)}% | ${result.metrics.normalized_cer?.toFixed(3) ?? '-'} | ${result.metrics.field_f1 == null ? '-' : `${(result.metrics.field_f1 * 100).toFixed(1)}%`} | ${result.averageDurationMs == null ? '-' : `${Math.round(result.averageDurationMs)} ms`} | ${result.averageTotalTokens == null ? '-' : Math.round(result.averageTotalTokens)} | ${result.totalEstimatedCostUsd == null ? '-' : `$${result.totalEstimatedCostUsd.toFixed(4)}`} |`),
+    ...Object.entries(summary.modeBreakdown ?? {}).map(([mode, r]) =>
+      `| ${mode} | ${r.totalCases} | ${(r.passRate * 100).toFixed(1)}% | ${r.metrics.normalized_cer?.toFixed(3) ?? '-'} | ${r.metrics.field_f1 == null ? '-' : `${(r.metrics.field_f1 * 100).toFixed(1)}%`} | ${r.averageDurationMs == null ? '-' : `${Math.round(r.averageDurationMs)} ms`} | ${r.averageTotalTokens == null ? '-' : Math.round(r.averageTotalTokens)} | ${r.totalEstimatedCostUsd == null ? '-' : `$${r.totalEstimatedCostUsd.toFixed(4)}`} |`,
+    ),
     '',
   ];
-
-  if (summary.notes?.length) lines.push('## Notes', '', ...summary.notes.map((note) => `- ${note}`), '');
+  if (summary.notes?.length) lines.push('## Notes', '', ...summary.notes.map((n) => `- ${n}`), '');
   lines.push('## Failures', '');
   if (summary.failures.length === 0) lines.push('- None');
-  else for (const failure of summary.failures) lines.push(`### ${failure.id}`, '', failure.message, '', ...failure.failedAssertions.map((entry) => `- ${entry}`), '');
+  else for (const f of summary.failures) lines.push(`### ${f.id}`, '', f.message, '', ...f.failedAssertions.map((e) => `- ${e}`), '');
   return `${lines.join('\n').trim()}\n`;
 }
 
-export function toEvalRunOutput(result: PresetRunResult): EvalRunOutput {
-  return { markdown: result.markdown, csv: result.csv, json: result.json };
-}
+export const toEvalRunOutput = (result: PresetRunResult): EvalRunOutput => ({
+  markdown: result.markdown, csv: result.csv, json: result.json,
+});

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -32,7 +32,7 @@ import { runBatch } from './runner';
 import { BatchOutputLock } from './output';
 import { cliExitCode } from './errors';
 import { toOcrRunResult, type OcrJobEvent } from './protocol';
-import { recordGeminiUsage } from '@open-ocr/engine/gemini/usage';
+import { recordGeminiUsage } from '@open-ocr/engine/gemini';
 import type { GeminiClientConfig } from '@open-ocr/engine/gemini/types';
 
 const discoverInputs = async (...args: Parameters<typeof discoverInputSet>) =>
@@ -399,5 +399,43 @@ describe('CLI live batch orchestration', () => {
     expect(result.documents[0].artifacts).toEqual([
       { path: target, mediaType: 'text/markdown', kind: 'markdown' },
     ]);
+  });
+
+  it('renders selected PDF pages for --pages and rejects out-of-range pages during dry-run', async () => {
+    const pdfPath = path.join(directory, 'invoice.pdf');
+    await copyFile(path.resolve(process.cwd(), 'evals/corpus/invoice.pdf'), pdfPath);
+
+    const liveOptions = resolveCliOptions({ pages: '1', output: outputDirectory, quiet: true }, {}, directory);
+    const [pdfInput] = await discoverInputs([pdfPath], liveOptions);
+    const summary = await runBatch([pdfInput], liveOptions, {
+      abortController: new AbortController(), writeStdout: () => undefined, writeStderr: () => undefined,
+    });
+    expect(summary).toMatchObject({ succeeded: 1, failed: 0 });
+    expect(summary.results[0].selectedPages).toEqual([1]);
+    const passedOptions = mockExtractTextFromFile.mock.calls[0]?.[4] as { pages?: Array<{ mimeType: string }> } | undefined;
+    expect(passedOptions?.pages).toHaveLength(1);
+    expect(passedOptions?.pages?.[0]?.mimeType).toBe('image/png');
+
+    const badOptions = resolveCliOptions({ pages: '99', dryRun: true, quiet: true }, {}, directory);
+    const drySummary = await runBatch([pdfInput], badOptions, {
+      abortController: new AbortController(), writeStdout: () => undefined, writeStderr: () => undefined,
+    });
+    expect(drySummary.results[0]).toMatchObject({ status: 'failed' });
+    expect(drySummary.results[0].error).toMatch(/out of range/u);
+  });
+
+  it('forwards --instruction into template preset extraction', async () => {
+    await writeFile(path.join(directory, 'invoice.jpg'), JPEG_BYTES);
+    const options = resolveCliOptions(
+      { preset: 'invoice', instruction: ['Normalize currency to EUR'], output: outputDirectory, quiet: true },
+      {}, directory,
+    );
+    const inputs = await discoverInputs(['*.jpg'], options);
+    await runBatch(inputs, options, {
+      abortController: new AbortController(), writeStdout: () => undefined, writeStderr: () => undefined,
+    });
+    expect(mockExtractPresetWithProvider.mock.calls[0]?.[6]).toMatchObject({
+      instructions: [{ prompt: 'Normalize currency to EUR' }],
+    });
   });
 });

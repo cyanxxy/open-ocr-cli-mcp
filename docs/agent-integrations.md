@@ -187,14 +187,21 @@ each request, not only the first.
 | Tool | Purpose |
 | --- | --- |
 | `ocr_capabilities` | Providers, models, modes, schemas, limits, error codes |
-| `ocr_extract` | Simple/template file extraction, including custom schemas |
+| `ocr_inspect` | Inspect local or base64 inputs (MIME type, size, dimensions, PDF pages, SHA-256) without credentials |
+| `ocr_status` | Audit an existing output directory inside the server working directory |
+| `ocr_doctor` | Diagnose runtime, config, and credential availability without exposing secrets |
+| `ocr_extract` | Simple/template file extraction, including custom schemas and PDF page ranges |
 | `ocr_run_agentic` | Iterative field extraction and regional re-OCR |
-| `ocr_web` | Public URL extraction |
+| `ocr_web` | Public URL extraction, with optional custom JSON Schema and instructions |
 | `ocr_read_artifact` | Read an issued artifact in bounded UTF-8 chunks |
 
 Discover argument schemas from `tools/list`. Local inputs are objects such as
-`{ "type": "path", "path": "/documents/invoice.pdf" }`. Stdin documents are
-rejected. Calls block until completion; use file/byte/cost limits and a
+`{ "type": "path", "path": "/documents/invoice.pdf" }` or inline base64 payloads
+`{ "type": "base64", "data": "<base64>", "mimeType": "image/png", "name": "scan.png" }`
+(capped at **5 MB decoded** / 7,000,000 chars; pass a `path` input for larger
+documents up to 70 MB images / 50 MB PDFs). When `ocr_status` is called without
+`outputDirectory`, it inspects the most recent `.open-ocr-results/<runId>` directory
+(falling back to `open-ocr-output`). Stdin documents are rejected. Calls block until completion; use file/byte/cost limits and a
 per-document timeout, with a client deadline long enough for the entire batch.
 Supply a progress token to receive lifecycle notifications. Propagate
 cancellation through the client SDK. The MCP Tasks extension is not implemented.

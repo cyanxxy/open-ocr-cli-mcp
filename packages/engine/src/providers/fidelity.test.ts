@@ -1,11 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { getExtractionPreset } from '../templates';
 import { extractPresetWithProvider, extractStructuredWithProvider, extractTextWithProvider } from './extraction';
 import { createChatCompletion } from './openaiCompatible';
-import { resetProviderRequestPolicy } from './requestPolicy';
+import { createProviderExecutionContext } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
-import { resetProviderUsage } from './usage';
 
 function config(): ProviderRuntimeConfig {
   return {
@@ -16,6 +15,7 @@ function config(): ProviderRuntimeConfig {
     model: 'm',
     baseUrl: 'http://127.0.0.1:9/v1',
     thinkingConfig: { level: 'MEDIUM', includeThoughts: false },
+    runtime: createProviderExecutionContext(),
   };
 }
 
@@ -35,11 +35,6 @@ function promptText(body: Record<string, unknown>): string {
   const messages = body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
   return messages[0].content.find((part) => part.type === 'text')?.text ?? '';
 }
-
-beforeEach(() => {
-  resetProviderRequestPolicy();
-  resetProviderUsage();
-});
 
 afterEach(() => vi.unstubAllGlobals());
 

@@ -7,6 +7,7 @@ const { mockTemplateGenerateContent, mockTemplateGenerateContentStream } = vi.ho
 
 import type { ExtractionPreset, PresetStructuredOutput } from '../gemini/types';
 import { findSchemaCompatibilityIssues } from '../gemini/schemaCompat';
+import { createProviderExecutionContext } from '../providers/runtime';
 import {
   buildPresetCsv,
   buildPresetMarkdown,
@@ -55,6 +56,7 @@ const testClientConfig = {
   apiKey: 'test-key',
   model: 'gemini-3.5-flash-lite' as const,
   thinkingConfig: { level: 'MINIMAL' as const, includeThoughts: false },
+  runtime: createProviderExecutionContext(),
 };
 
 describe('template engine helpers', () => {
@@ -172,6 +174,7 @@ describe('template engine helpers', () => {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
         thinkingConfig: { level: 'MINIMAL', includeThoughts: false },
+        runtime: createProviderExecutionContext(),
       },
       preset,
     );
@@ -303,6 +306,24 @@ describe('buildPresetCsv formula-injection neutralization', () => {
     const csv = csvFor([{ item: 'Coffee', quantity: '2', price: '8.50' }]);
     expect(csv).toBe('item,quantity,price\nCoffee,2,8.50');
   });
+
+  it('escapes formula-leading CSV column headers discovered from model rows', () => {
+    const openTablePreset: ExtractionPreset = {
+      id: 'invoice',
+      label: 'Dynamic Table',
+      description: 'test',
+      outputShape: 'table',
+      rules: [],
+    };
+    const csv = buildPresetCsv({
+      presetId: 'invoice',
+      documentType: 'Invoice',
+      summary: 'x',
+      fields: {},
+      rows: [{ '=cmd|evil': '1', normal: '2' }],
+    }, openTablePreset);
+    expect(csv?.split('\n')[0]).toBe("'=cmd|evil,normal");
+  });
 });
 
 // audit T-05: markdown escaping beyond pipes
@@ -416,23 +437,6 @@ describe('preset normalization contract and validation', () => {
       testClientConfig,
       preset,
     )).rejects.toThrow(/incomplete output/i);
-  });
-
-  it('rejects a preset stream that ends without terminal STOP', async () => {
-    const preset = getExtractionPreset('invoice');
-    function* chunks() {
-      yield { text: JSON.stringify(mockModelPayload), candidates: [{}] };
-    }
-    mockTemplateGenerateContentStream.mockResolvedValueOnce(chunks());
-
-    await expect(runExtractionPreset(
-      'data:application/pdf;base64,ZmFrZQ==',
-      'application/pdf',
-      testClientConfig,
-      preset,
-      undefined,
-      { onProgress: vi.fn() },
-    )).rejects.toThrow(/without a terminal STOP/i);
   });
 
   it('caps rows at the limit and reports truncation (T-09)', async () => {

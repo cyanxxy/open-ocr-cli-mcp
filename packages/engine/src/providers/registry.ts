@@ -9,6 +9,10 @@ import { GEMINI_MODELS, type GeminiModel, type ThinkingLevel } from '../gemini/t
 
 export { GEMINI_MODELS };
 
+const ALL_TRUE = {
+  images: true, pdfs: true, structuredOutput: true, toolCalling: true, reasoning: true, webUrls: true,
+} as const;
+
 export const PROVIDER_PROFILES: Record<ProviderId, ProviderProfile> = {
   gemini: {
     id: 'gemini',
@@ -18,35 +22,17 @@ export const PROVIDER_PROFILES: Record<ProviderId, ProviderProfile> = {
     defaultApiKeyEnv: 'GEMINI_API_KEY',
     models: GEMINI_MODELS,
     inputImageMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'],
-    capabilities: {
-      images: true,
-      pdfs: true,
-      structuredOutput: true,
-      toolCalling: true,
-      reasoning: true,
-      webUrls: true,
-    },
+    capabilities: ALL_TRUE,
   },
   kimi: {
     id: 'kimi',
     label: 'Moonshot Kimi',
-    // https://platform.kimi.ai/docs/models.md (2026-11-01): K3.1 Pro is the
-    // flagship; K3 is the "previous-generation flagship" and costs more.
     defaultModel: 'kimi-k3.1-pro',
     defaultBaseUrl: 'https://api.moonshot.ai/v1',
     defaultApiKeyEnv: 'MOONSHOT_API_KEY',
     models: ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3'],
-    // https://platform.kimi.ai/docs/guide/use-kimi-vision-model.md also lists
-    // image/bmp, which this CLI does not ingest for any provider.
     inputImageMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/heic', 'image/heif'],
-    capabilities: {
-      images: true,
-      pdfs: true,
-      structuredOutput: true,
-      toolCalling: true,
-      reasoning: true,
-      webUrls: true,
-    },
+    capabilities: ALL_TRUE,
   },
   muse: {
     id: 'muse',
@@ -54,20 +40,9 @@ export const PROVIDER_PROFILES: Record<ProviderId, ProviderProfile> = {
     defaultModel: 'muse-spark-1.3',
     defaultBaseUrl: 'https://api.meta.ai/v1',
     defaultApiKeyEnv: 'META_API_KEY',
-    // Contributor variants permit training on submitted documents. They remain
-    // available by explicit model ID, but are not suggested during discovery.
     models: ['muse-spark-1.3', 'muse-wonder-1.0'],
     inputImageMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-    capabilities: {
-      images: true,
-      // Meta documents Chat Completions PDF parts as
-      // { type: "file", file: { filename, file_data } } (same family as OpenRouter).
-      pdfs: true,
-      structuredOutput: true,
-      toolCalling: true,
-      reasoning: true,
-      webUrls: true,
-    },
+    capabilities: ALL_TRUE,
   },
   openrouter: {
     id: 'openrouter',
@@ -76,7 +51,6 @@ export const PROVIDER_PROFILES: Record<ProviderId, ProviderProfile> = {
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     defaultApiKeyEnv: 'OPENROUTER_API_KEY',
     models: [
-      // Current models that natively read both images and PDFs.
       ...GEMINI_MODELS.map((model) => `google/${model}`),
       'meta/muse-spark-1.3',
       'meta/muse-wonder',
@@ -119,39 +93,36 @@ export const PROVIDER_PROFILES: Record<ProviderId, ProviderProfile> = {
   },
 };
 
-export function providerProfile(provider: ProviderId): ProviderProfile {
-  return PROVIDER_PROFILES[provider];
-}
+export const providerProfile = (provider: ProviderId): ProviderProfile => PROVIDER_PROFILES[provider];
+export const providerDefaultModel = (provider: ProviderId): string | undefined => PROVIDER_PROFILES[provider].defaultModel;
+export const providerDefaultApiKeyEnv = (provider: ProviderId): string => PROVIDER_PROFILES[provider].defaultApiKeyEnv;
+export const providerDefaultBaseUrl = (provider: ProviderId): string => PROVIDER_PROFILES[provider].defaultBaseUrl;
 
-export function providerDefaultModel(provider: ProviderId): string | undefined {
-  return providerProfile(provider).defaultModel;
-}
-
-export function providerDefaultApiKeyEnv(provider: ProviderId): string {
-  return providerProfile(provider).defaultApiKeyEnv;
-}
-
-export function providerDefaultBaseUrl(provider: ProviderId): string {
-  return providerProfile(provider).defaultBaseUrl;
-}
-
-/** True when the selected route targets the Kimi K3-series reasoning contract (K3, K3.1 Pro). */
 export function isKimiK3Route(provider: ProviderId, model: string): boolean {
   if (provider === 'kimi') return /^kimi-k3(?:$|[-.])/u.test(model);
-  // OpenRouter model variants use a colon suffix (for example routing
-  // variants). They still target K3 and therefore keep K3's exact effort
-  // contract instead of the gateway's generic effort vocabulary.
   return provider === 'openrouter' && /^moonshotai\/kimi-k3(?:$|[-.:])/u.test(model);
 }
 
-const FULL_EFFORTS: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MAX'];
+interface ThinkingContract {
+  levels: readonly ThinkingLevel[];
+  defaultLevel: ThinkingLevel;
+}
 
-/**
- * OpenRouter's published reasoning contract per route (`reasoning.supported_efforts`
- * and `default_effort` in https://openrouter.ai/api/v1/models, 2026-10-28).
- * `none` is omitted: it disables reasoning and has no host-level equivalent.
- */
-const OPENROUTER_REASONING: Record<string, { levels: readonly ThinkingLevel[]; defaultLevel: ThinkingLevel }> = {
+const FULL_EFFORTS: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MAX'];
+const MUSE_EFFORTS: readonly ThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MAX'];
+const GEMINI_STD: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH'];
+const GEMINI_XHIGH: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH', 'XHIGH'];
+
+const GEMINI_THINKING: Record<GeminiModel, ThinkingContract> = {
+  'gemini-3.8-flash': { levels: GEMINI_STD, defaultLevel: 'MEDIUM' },
+  'gemini-4-argon': { levels: GEMINI_STD, defaultLevel: 'MEDIUM' },
+  'gemini-4-carbon': { levels: GEMINI_STD, defaultLevel: 'MEDIUM' },
+  'gemini-4-hydrogen': { levels: GEMINI_XHIGH, defaultLevel: 'HIGH' },
+  'gemini-4-neon': { levels: GEMINI_XHIGH, defaultLevel: 'HIGH' },
+  'gemini-3.5-flash-lite': { levels: ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'], defaultLevel: 'MINIMAL' },
+};
+
+const OPENROUTER_REASONING: Record<string, ThinkingContract> = {
   'openai/gpt-6.1-sol': { levels: FULL_EFFORTS, defaultLevel: 'MEDIUM' },
   'openai/gpt-6.1-terra': { levels: FULL_EFFORTS, defaultLevel: 'MEDIUM' },
   'openai/gpt-6-luna': { levels: FULL_EFFORTS, defaultLevel: 'MEDIUM' },
@@ -159,40 +130,12 @@ const OPENROUTER_REASONING: Record<string, { levels: readonly ThinkingLevel[]; d
   'anthropic/claude-opus-5.5': { levels: FULL_EFFORTS, defaultLevel: 'HIGH' },
   'anthropic/claude-sonnet-5.5': { levels: FULL_EFFORTS, defaultLevel: 'HIGH' },
   'anthropic/claude-haiku-5.5': { levels: FULL_EFFORTS, defaultLevel: 'MEDIUM' },
-  // Successor to Fable 5.1. Its catalog entry could not be fetched on
-  // 2026-11-21; the effort contract follows Fable 5.1's.
   'anthropic/claude-fable-5.2': { levels: FULL_EFFORTS, defaultLevel: 'HIGH' },
   'anthropic/claude-fable-5.1': { levels: FULL_EFFORTS, defaultLevel: 'HIGH' },
-  'x-ai/grok-4.7': { levels: ['LOW', 'MEDIUM', 'HIGH', 'XHIGH'], defaultLevel: 'HIGH' },
+  'x-ai/grok-4.7': { levels: GEMINI_XHIGH, defaultLevel: 'HIGH' },
   'mistralai/mistral-medium-3-5': { levels: ['HIGH'], defaultLevel: 'HIGH' },
 };
 
-const MUSE_EFFORTS: readonly ThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MAX'];
-
-const GEMINI_STANDARD_LEVELS: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH'];
-const GEMINI_XHIGH_LEVELS: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH', 'XHIGH'];
-
-/**
- * Thinking contract per native Gemini model. Typed over every GEMINI_MODELS
- * entry, so a new ID without a row fails to compile instead of inheriting a
- * level set; an ID outside the table has no known levels and fails closed.
- * Gemini 4 models reject MINIMAL; XHIGH is offered by 4 Hydrogen and 4 Neon.
- */
-interface ThinkingContract {
-  levels: readonly ThinkingLevel[];
-  defaultLevel: ThinkingLevel;
-}
-
-const GEMINI_THINKING: Record<GeminiModel, ThinkingContract> = {
-  'gemini-3.8-flash': { levels: GEMINI_STANDARD_LEVELS, defaultLevel: 'MEDIUM' },
-  'gemini-4-argon': { levels: GEMINI_STANDARD_LEVELS, defaultLevel: 'MEDIUM' },
-  'gemini-4-carbon': { levels: GEMINI_STANDARD_LEVELS, defaultLevel: 'MEDIUM' },
-  'gemini-4-hydrogen': { levels: GEMINI_XHIGH_LEVELS, defaultLevel: 'HIGH' },
-  'gemini-4-neon': { levels: GEMINI_XHIGH_LEVELS, defaultLevel: 'HIGH' },
-  'gemini-3.5-flash-lite': { levels: ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'], defaultLevel: 'MINIMAL' },
-};
-
-/** The Gemini thinking contract for a direct or OpenRouter `google/` route, if the model is curated. */
 function geminiThinkingContract(provider: ProviderId, routedModel: string): ThinkingContract | undefined {
   const geminiModel = provider === 'gemini'
     ? routedModel
@@ -202,7 +145,6 @@ function geminiThinkingContract(provider: ProviderId, routedModel: string): Thin
     : undefined;
 }
 
-/** Current, verified reasoning contracts; unlisted gateway models remain model-dependent. */
 export function knownModelThinkingLevels(provider: ProviderId, model: string): readonly ThinkingLevel[] | undefined {
   if (isKimiK3Route(provider, model)) return ['LOW', 'HIGH', 'MAX'];
   const routedModel = provider === 'openrouter' ? model.split(':')[0] : model;
@@ -211,11 +153,12 @@ export function knownModelThinkingLevels(provider: ProviderId, model: string): r
   const museModel = provider === 'muse'
     ? model
     : provider === 'openrouter' && routedModel.startsWith('meta/') ? routedModel.slice(5) : undefined;
-  // Contributor mode does not offer `max` (https://dev.meta.ai/docs/models).
   if (museModel === 'muse-spark-1.3-contributor') return MUSE_EFFORTS.filter((level) => level !== 'MAX');
   if (museModel && ['muse-spark-1.3', 'muse-wonder-1.0', 'muse-wonder'].includes(museModel)) return MUSE_EFFORTS;
-  if (provider === 'openrouter') return OPENROUTER_REASONING[routedModel]?.levels;
-  return undefined;
+  const openrouterContract = provider === 'openrouter' && Object.hasOwn(OPENROUTER_REASONING, routedModel)
+    ? OPENROUTER_REASONING[routedModel]
+    : undefined;
+  return openrouterContract?.levels;
 }
 
 export function providerDefaultThinkingLevel(provider: ProviderId, model: string): ThinkingLevel {
@@ -223,8 +166,9 @@ export function providerDefaultThinkingLevel(provider: ProviderId, model: string
   const routedModel = provider === 'openrouter' ? model.split(':')[0] : model;
   const gemini = geminiThinkingContract(provider, routedModel);
   if (gemini) return gemini.defaultLevel;
-  if (provider === 'openrouter') return OPENROUTER_REASONING[routedModel]?.defaultLevel ?? 'MEDIUM';
-  return 'MEDIUM';
+  return provider === 'openrouter' && Object.hasOwn(OPENROUTER_REASONING, routedModel)
+    ? OPENROUTER_REASONING[routedModel].defaultLevel
+    : 'MEDIUM';
 }
 
 export function isLocalBaseUrl(baseUrl: string): boolean {
@@ -236,10 +180,6 @@ export function isLocalBaseUrl(baseUrl: string): boolean {
   }
 }
 
-function cloudflareGatewayRoot(accountId: string, gatewayId: string): string {
-  return `https://gateway.ai.cloudflare.com/v1/${encodeURIComponent(accountId)}/${encodeURIComponent(gatewayId)}`;
-}
-
 export function resolveProviderBaseUrl(input: {
   provider: ProviderId;
   gateway: GatewayId;
@@ -248,13 +188,12 @@ export function resolveProviderBaseUrl(input: {
   cloudflareGatewayId?: string;
   cloudflareProvider?: string;
 }): string {
-  if (input.baseUrl) return input.baseUrl.replace(/\/$/, '');
+  if (input.baseUrl) return input.baseUrl.replace(/\/$/u, '');
   if (input.gateway === 'direct') return providerDefaultBaseUrl(input.provider);
-
   if (!input.cloudflareAccountId || !input.cloudflareGatewayId) {
     throw new Error('Cloudflare AI Gateway requires cloudflareAccountId and cloudflareGatewayId');
   }
-  const root = cloudflareGatewayRoot(input.cloudflareAccountId, input.cloudflareGatewayId);
+  const root = `https://gateway.ai.cloudflare.com/v1/${encodeURIComponent(input.cloudflareAccountId)}/${encodeURIComponent(input.cloudflareGatewayId)}`;
   if (input.provider === 'gemini') return `${root}/google-ai-studio`;
   if (input.provider === 'openrouter') return `${root}/openrouter`;
   if (!input.cloudflareProvider) {
@@ -265,18 +204,6 @@ export function resolveProviderBaseUrl(input: {
   return `${root}/custom-${encodeURIComponent(input.cloudflareProvider)}/v1`;
 }
 
-/**
- * The key a Gemini client sends as `x-goog-api-key`.
- *
- * Under Cloudflare BYOK the gateway substitutes the stored provider key "only
- * when the provider authorization header is absent"; a real key in that header
- * is forwarded instead and a placeholder causes a provider authentication error
- * (developers.cloudflare.com/ai-gateway/configuration/bring-your-own-keys).
- * Cloudflare's @google/genai BYOK example therefore passes the gateway token as
- * `apiKey` (developers.cloudflare.com/ai-gateway/usage/providers/google-ai-studio).
- * The user's own Gemini key is never sent in BYOK mode — the same rule as the
- * omitted `Authorization` header on OpenAI-compatible routes.
- */
 export function geminiRequestApiKey(
   config: Pick<ProviderRuntimeConfig, 'apiKey' | 'cloudflareByok' | 'gatewayToken'>,
 ): string {
@@ -288,13 +215,55 @@ export function providerRequestHeaders(config: ProviderRuntimeConfig): Record<st
   if (config.gatewayToken) headers['cf-aig-authorization'] = `Bearer ${config.gatewayToken}`;
   if (config.cloudflareByokAlias) headers['cf-aig-byok-alias'] = config.cloudflareByokAlias;
   if (config.provider === 'openrouter') {
-    // App attribution: https://openrouter.ai/docs/app-attribution.
-    // `X-OpenRouter-Title` is the current header; `X-Title` remains an alias.
     headers['HTTP-Referer'] = 'https://github.com/cyanxxy/open-ocr-cli-mcp';
     headers['X-OpenRouter-Title'] = 'Open OCR CLI & MCP';
   }
   return headers;
 }
+
+type PriceResolver = ProviderTokenPrice | ((inputTokens: number, now: number) => ProviderTokenPrice);
+
+const p = (inputPerMillionUsd: number, outputPerMillionUsd: number, cachedInputPerMillionUsd?: number): ProviderTokenPrice => ({
+  inputPerMillionUsd,
+  ...(cachedInputPerMillionUsd !== undefined ? { cachedInputPerMillionUsd } : {}),
+  outputPerMillionUsd,
+});
+
+const tiered = (threshold: number, low: ProviderTokenPrice, high: ProviderTokenPrice): PriceResolver =>
+  (tokens) => (tokens >= threshold ? high : low);
+
+const scheduled = (cutoffUtc: number, before: ProviderTokenPrice, after: ProviderTokenPrice): PriceResolver =>
+  (_tokens, now) => (now < cutoffUtc ? before : after);
+
+const DEC_2026 = Date.UTC(2026, 11, 1);
+const JAN_2027 = Date.UTC(2027, 0, 1);
+
+const MODEL_PRICES: Record<string, PriceResolver> = {
+  'kimi-k3': p(3, 15, 0.3),
+  'kimi-k3.1-pro': p(2, 10, 0.2),
+  'kimi-k3.1-pro-highspeed': p(4, 20, 0.2),
+  'gemini-3.8-flash': scheduled(JAN_2027, p(0.75, 3.75, 0.075), p(1.5, 7.5, 0.15)),
+  'gemini-4-argon': scheduled(DEC_2026, p(2, 10, 0.1), p(4, 20, 0.2)),
+  'gemini-4-carbon': scheduled(DEC_2026, p(2, 10, 0.1), p(4, 20, 0.2)),
+  'gemini-4-hydrogen': p(1.5, 7.5, 0.075),
+  'gemini-4-neon': p(3, 15, 0.15),
+  'gemini-3.5-flash-lite': p(0.3, 2.5, 0.03),
+  'muse-spark-1.3': p(1.25, 4.25, 0.15),
+  'muse-spark-1.3-contributor': p(0.1, 0.2, 0.002),
+  'muse-wonder-1.0': p(4, 20, 0.2),
+  'muse-wonder': p(4, 20, 0.2),
+  'openai/gpt-6.1-sol': tiered(272_000, p(2, 10, 0.1), p(4, 15, 0.2)),
+  'openai/gpt-6.1-terra': tiered(272_000, p(1, 5, 0.05), p(2, 7.5, 0.1)),
+  'openai/gpt-6-astra': tiered(272_000, p(10, 50, 1), p(20, 75, 2)),
+  'openai/gpt-6-luna': tiered(272_000, p(0.1, 0.5, 0.01), p(0.2, 0.75, 0.02)),
+  'anthropic/claude-opus-5.5': p(4, 20, 0.2),
+  'anthropic/claude-sonnet-5.5': p(2, 10, 0.1),
+  'anthropic/claude-haiku-5.5': tiered(100_000, p(0.1, 0.5, 0.01), p(0.5, 2.5, 0.05)),
+  'anthropic/claude-fable-5.1': p(10, 50, 0.25),
+  'anthropic/claude-fable-5.2': p(8, 40, 0.2),
+  'x-ai/grok-4.7': tiered(200_000, p(2, 6, 0.5), p(4, 12, 1)),
+  'mistralai/mistral-medium-3-5': p(1.5, 7.5),
+};
 
 export function providerTokenPrice(
   config: Pick<ProviderRuntimeConfig, 'provider' | 'model' | 'inputPricePerMillionUsd' | 'outputPricePerMillionUsd'>,
@@ -307,111 +276,20 @@ export function providerTokenPrice(
       outputPerMillionUsd: config.outputPricePerMillionUsd,
     };
   }
-  // Identical model strings on a generic/private endpoint do not establish its
-  // billing rate. Only named provider routes may use the verified price table.
   if (config.provider === 'openai-compatible') return undefined;
-  const explicitMuseContributor = config.provider === 'muse'
-    && config.model === 'muse-spark-1.3-contributor';
-  if (config.provider !== 'openrouter' && !explicitMuseContributor && !providerProfile(config.provider).models.includes(config.model)) {
+  const explicitMuseContributor = config.provider === 'muse' && config.model === 'muse-spark-1.3-contributor';
+  if (config.provider !== 'openrouter' && !explicitMuseContributor && !PROVIDER_PROFILES[config.provider].models.includes(config.model)) {
     return undefined;
   }
   const model = config.provider === 'openrouter'
-    ? config.model.replace(/^google\//, '').replace(/^moonshotai\//, '').replace(/^meta\//, '')
+    ? config.model.replace(/^(?:google|moonshotai|meta)\//u, '')
     : config.model;
-  // OpenRouter's catalog headline for google/gemini-3.8-flash
-  // (https://openrouter.ai/api/v1/models, 2026-11-01) is $0.825 / $0.0825
-  // cached / $4.125, 10% above Google's list price; its other routes match the
-  // upstream list prices below. This estimate is only a fallback: OpenRouter's
-  // per-response `usage.cost` takes precedence. After Google's 2027 change the
-  // same 10% uplift is applied until the catalog says otherwise.
   if (config.provider === 'openrouter' && model === 'gemini-3.8-flash') {
-    return now < Date.UTC(2027, 0, 1)
-      ? { inputPerMillionUsd: 0.825, cachedInputPerMillionUsd: 0.0825, outputPerMillionUsd: 4.125 }
-      : { inputPerMillionUsd: 1.65, cachedInputPerMillionUsd: 0.165, outputPerMillionUsd: 8.25 };
+    return now < JAN_2027 ? p(0.825, 4.125, 0.0825) : p(1.65, 8.25, 0.165);
   }
-  switch (model) {
-    // Verified against https://platform.kimi.ai/docs/pricing/chat on 2026-10-28.
-    // Cached input is billed at the cache-hit price only. OpenRouter routes use
-    // Moonshot's first-party rate: its catalog headline is the cheapest of many
-    // third-party hosts, and the response's actual cost takes precedence anyway.
-    case 'kimi-k3':
-      return { inputPerMillionUsd: 3, cachedInputPerMillionUsd: 0.3, outputPerMillionUsd: 15 };
-    case 'kimi-k3.1-pro':
-      return { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 10 };
-    case 'kimi-k3.1-pro-highspeed':
-      return { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 20 };
-    // Standard paid-tier rates: https://ai.google.dev/gemini-api/docs/pricing
-    // The published introductory discount ends at the start of 2027 (UTC).
-    case 'gemini-3.8-flash':
-      return now < Date.UTC(2027, 0, 1)
-        ? { inputPerMillionUsd: 0.75, cachedInputPerMillionUsd: 0.075, outputPerMillionUsd: 3.75 }
-        : { inputPerMillionUsd: 1.5, cachedInputPerMillionUsd: 0.15, outputPerMillionUsd: 7.5 };
-    // Published rates double on 2026-12-01 (UTC). Implicit caching only.
-    case 'gemini-4-argon':
-      return now < Date.UTC(2026, 11, 1)
-        ? { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 10 }
-        : { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 20 };
-    case 'gemini-3.5-flash-lite':
-      return { inputPerMillionUsd: 0.3, cachedInputPerMillionUsd: 0.03, outputPerMillionUsd: 2.5 };
-    // Gemini 4 Carbon, Hydrogen and Neon list prices, checked 2026-11-21 via
-    // secondary sources (ai.google.dev was not reachable). Carbon's rates
-    // double on 2026-12-01 (UTC), like Argon's.
-    case 'gemini-4-carbon':
-      return now < Date.UTC(2026, 11, 1)
-        ? { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 10 }
-        : { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 20 };
-    case 'gemini-4-hydrogen':
-      return { inputPerMillionUsd: 1.5, cachedInputPerMillionUsd: 0.075, outputPerMillionUsd: 7.5 };
-    case 'gemini-4-neon':
-      return { inputPerMillionUsd: 3, cachedInputPerMillionUsd: 0.15, outputPerMillionUsd: 15 };
-    // https://dev.meta.ai/docs/pricing-rate-limits (verified 2026-10-28).
-    case 'muse-spark-1.3':
-      return { inputPerMillionUsd: 1.25, cachedInputPerMillionUsd: 0.15, outputPerMillionUsd: 4.25 };
-    case 'muse-spark-1.3-contributor':
-      return { inputPerMillionUsd: 0.1, cachedInputPerMillionUsd: 0.002, outputPerMillionUsd: 0.2 };
-    case 'muse-wonder-1.0':
-    case 'muse-wonder':
-      return { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 20 };
-    // OpenRouter catalog prices, https://openrouter.ai/api/v1/models (2026-10-28).
-    // Actual response cost takes precedence over these estimates.
-    case 'openai/gpt-6.1-sol':
-      return inputTokens >= 272_000
-        ? { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 15 }
-        : { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 10 };
-    case 'openai/gpt-6.1-terra':
-      return inputTokens >= 272_000
-        ? { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 7.5 }
-        : { inputPerMillionUsd: 1, cachedInputPerMillionUsd: 0.05, outputPerMillionUsd: 5 };
-    case 'openai/gpt-6-astra':
-      return inputTokens >= 272_000
-        ? { inputPerMillionUsd: 20, cachedInputPerMillionUsd: 2, outputPerMillionUsd: 75 }
-        : { inputPerMillionUsd: 10, cachedInputPerMillionUsd: 1, outputPerMillionUsd: 50 };
-    case 'openai/gpt-6-luna':
-      return inputTokens >= 272_000
-        ? { inputPerMillionUsd: 0.2, cachedInputPerMillionUsd: 0.02, outputPerMillionUsd: 0.75 }
-        : { inputPerMillionUsd: 0.1, cachedInputPerMillionUsd: 0.01, outputPerMillionUsd: 0.5 };
-    case 'anthropic/claude-opus-5.5':
-      return { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 20 };
-    case 'anthropic/claude-sonnet-5.5':
-      return { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.1, outputPerMillionUsd: 10 };
-    case 'anthropic/claude-haiku-5.5':
-      return inputTokens >= 100_000
-        ? { inputPerMillionUsd: 0.5, cachedInputPerMillionUsd: 0.05, outputPerMillionUsd: 2.5 }
-        : { inputPerMillionUsd: 0.1, cachedInputPerMillionUsd: 0.01, outputPerMillionUsd: 0.5 };
-    case 'anthropic/claude-fable-5.1':
-      return { inputPerMillionUsd: 10, cachedInputPerMillionUsd: 0.25, outputPerMillionUsd: 50 };
-    // Anthropic's list price (2026-11-21); the OpenRouter catalog was not reachable.
-    case 'anthropic/claude-fable-5.2':
-      return { inputPerMillionUsd: 8, cachedInputPerMillionUsd: 0.2, outputPerMillionUsd: 40 };
-    case 'x-ai/grok-4.7':
-      return inputTokens >= 200_000
-        ? { inputPerMillionUsd: 4, cachedInputPerMillionUsd: 1, outputPerMillionUsd: 12 }
-        : { inputPerMillionUsd: 2, cachedInputPerMillionUsd: 0.5, outputPerMillionUsd: 6 };
-    case 'mistralai/mistral-medium-3-5':
-      return { inputPerMillionUsd: 1.5, outputPerMillionUsd: 7.5 };
-    default:
-      return undefined;
-  }
+  if (!Object.hasOwn(MODEL_PRICES, model)) return undefined;
+  const entry = MODEL_PRICES[model];
+  return typeof entry === 'function' ? entry(inputTokens, now) : entry;
 }
 
 export function estimateProviderRequestCostUsd(
@@ -423,11 +301,11 @@ export function estimateProviderRequestCostUsd(
 ): number {
   const price = providerTokenPrice(config, inputTokens);
   if (!price) return 0;
-  const billedCachedTokens = Math.min(Math.max(cachedTokens, 0), inputTokens);
-  const uncachedInputTokens = inputTokens - billedCachedTokens;
+  const billedCached = Math.min(Math.max(cachedTokens, 0), inputTokens);
+  const uncachedInput = inputTokens - billedCached;
   return (
-    uncachedInputTokens * price.inputPerMillionUsd
-    + billedCachedTokens * (price.cachedInputPerMillionUsd ?? price.inputPerMillionUsd)
+    uncachedInput * price.inputPerMillionUsd
+    + billedCached * (price.cachedInputPerMillionUsd ?? price.inputPerMillionUsd)
     + (outputTokens + thoughtTokens) * price.outputPerMillionUsd
   ) / 1_000_000;
 }

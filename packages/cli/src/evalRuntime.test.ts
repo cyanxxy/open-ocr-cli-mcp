@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getProviderUsage, type ProviderRuntimeConfig } from '@open-ocr/engine/providers';
+import { createProviderExecutionContext, getProviderUsage, type ProviderRuntimeConfig } from '@open-ocr/engine/providers';
 import { validateEvalCase } from '@open-ocr/engine/evals';
 import { formatEvalError, resolveEvalThinkingConfig, resolveEvalTokenPrices, runEvalCase } from '../../../evals/run';
 
@@ -26,6 +26,7 @@ function config(inputPrice: number, outputPrice: number): ProviderRuntimeConfig 
     apiKey: 'test-key', apiKeyEnv: 'TEST_KEY',
     baseUrl: 'https://generativelanguage.googleapis.com',
     inputPricePerMillionUsd: inputPrice, outputPricePerMillionUsd: outputPrice,
+    runtime: createProviderExecutionContext(),
   };
 }
 
@@ -54,23 +55,25 @@ beforeEach(() => {
 
 describe('eval case usage accounting', () => {
   it('isolates concurrent cases and repetitions while honoring custom Gemini prices', async () => {
-    const before = getProviderUsage();
+    const unrelated = createProviderExecutionContext();
+    const before = getProviderUsage(unrelated);
     const [first, second] = await Promise.all([
       runEvalCase(evalCase('simple'), config(100, 200), 0),
       runEvalCase(evalCase('simple'), config(1, 2), 1),
     ]);
     expect(first.result.execution).toMatchObject({ apiRequests: 1, estimatedCostUsd: 0.14, repeatIndex: 0 });
     expect(second.result.execution).toMatchObject({ apiRequests: 1, estimatedCostUsd: 0.0014, repeatIndex: 1 });
-    expect(getProviderUsage()).toEqual(before);
+    expect(getProviderUsage(unrelated)).toEqual(before);
   });
 
   it('records every Gemini agent continuation against the same isolated case prices', async () => {
-    const before = getProviderUsage();
+    const unrelated = createProviderExecutionContext();
+    const before = getProviderUsage(unrelated);
     const result = await runEvalCase(evalCase('agentic'), config(100, 200), 0);
     // The agent retries an empty opener once before returning partial output.
     expect(mocks.createInteraction).toHaveBeenCalledTimes(2);
     expect(result.result.execution).toMatchObject({ apiRequests: 2, estimatedCostUsd: 0.28 });
-    expect(getProviderUsage()).toEqual(before);
+    expect(getProviderUsage(unrelated)).toEqual(before);
   });
 });
 

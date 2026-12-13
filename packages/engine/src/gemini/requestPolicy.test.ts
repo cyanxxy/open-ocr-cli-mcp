@@ -1,30 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  configureGeminiRequestPolicy,
-  GeminiCostLimitError,
-  resetGeminiRequestPolicy,
-  waitForGeminiRequestSlot,
-} from './requestPolicy';
-import { recordGeminiUsage, resetGeminiUsage } from './usage';
+  createProviderExecutionContext,
+  ProviderCostLimitError,
+  recordGeminiUsage,
+  waitForProviderRequestSlot,
+} from '../providers/runtime';
 
 afterEach(() => {
-  resetGeminiRequestPolicy();
-  resetGeminiUsage();
   vi.useRealTimers();
 });
 
 describe('Gemini request policy', () => {
   it('does not delay requests when no rate limit is configured', async () => {
-    await expect(waitForGeminiRequestSlot()).resolves.toBeUndefined();
+    const runtime = createProviderExecutionContext();
+    await expect(waitForProviderRequestSlot(undefined, runtime)).resolves.toBeUndefined();
   });
 
   it('spaces queued requests according to the configured RPM', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000);
-    configureGeminiRequestPolicy({ requestsPerMinute: 60 });
-    await waitForGeminiRequestSlot();
-    const second = waitForGeminiRequestSlot();
+    const runtime = createProviderExecutionContext({ requestsPerMinute: 60 });
+    await waitForProviderRequestSlot(undefined, runtime);
+    const second = waitForProviderRequestSlot(undefined, runtime);
     await vi.advanceTimersByTimeAsync(999);
     let completed = false;
     void second.then(() => { completed = true; });
@@ -37,15 +35,15 @@ describe('Gemini request policy', () => {
   it('aborts immediately while waiting behind another rate-limited request', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000);
-    configureGeminiRequestPolicy({ requestsPerMinute: 60 });
-    await waitForGeminiRequestSlot();
-    const second = waitForGeminiRequestSlot();
+    const runtime = createProviderExecutionContext({ requestsPerMinute: 60 });
+    await waitForProviderRequestSlot(undefined, runtime);
+    const second = waitForProviderRequestSlot(undefined, runtime);
     const abortController = new AbortController();
-    const queued = waitForGeminiRequestSlot(abortController.signal);
+    const queued = waitForProviderRequestSlot(abortController.signal, runtime);
 
     abortController.abort(new Error('Interrupted'));
     await expect(queued).rejects.toThrow('Interrupted');
-    const following = waitForGeminiRequestSlot();
+    const following = waitForProviderRequestSlot(undefined, runtime);
 
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(second).resolves.toBeUndefined();
@@ -58,12 +56,12 @@ describe('Gemini request policy', () => {
   });
 
   it('blocks the next request after recorded usage reaches the cost limit', async () => {
-    configureGeminiRequestPolicy({ maxCostUsd: 0.000001 });
-    await waitForGeminiRequestSlot();
+    const runtime = createProviderExecutionContext({ maxCostUsd: 0.000001 });
+    await waitForProviderRequestSlot(undefined, runtime);
     recordGeminiUsage({
       usageMetadata: { promptTokenCount: 1_000, candidatesTokenCount: 100, totalTokenCount: 1_100 },
-    }, 'gemini-3.8-flash');
+    }, 'gemini-3.8-flash', runtime);
 
-    await expect(waitForGeminiRequestSlot()).rejects.toBeInstanceOf(GeminiCostLimitError);
+    await expect(waitForProviderRequestSlot(undefined, runtime)).rejects.toBeInstanceOf(ProviderCostLimitError);
   });
 });

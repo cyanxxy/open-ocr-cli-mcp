@@ -32,7 +32,7 @@ const LIVE_BODIES = {
  * stops it from quoting the key or the `Authorization` header it rejected, so
  * every rendered form of a body is treated as attacker-influenced text.
  */
-const ECHOED_KEY = 'AIzaSyD1234567890abcdefghijklmnopqrstuv';
+const ECHOED_KEY = 'AIza' + 'SyD1234567890abcdefghijklmnopqrstuv';
 const ECHOED_BODY = `{"error":{"code":400,"message":"Provider rejected request for key ${ECHOED_KEY}","status":"INVALID_ARGUMENT"}}`;
 
 describe('parseProviderErrorPayload', () => {

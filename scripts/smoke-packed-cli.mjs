@@ -82,10 +82,20 @@ try {
     path.join(root, 'evals', 'corpus', 'invoice.pdf'),
     '--provider',
     'gemini',
+    '--pages',
+    '1',
     '--no-config',
     '--dry-run',
     '--quiet',
   ]);
+  const inspectReport = JSON.parse(run(executable, [
+    'inspect',
+    path.join(root, 'evals', 'corpus', 'invoice.pdf'),
+    '--json',
+  ]));
+  if (inspectReport.validFiles !== 1 || inspectReport.files?.[0]?.mimeType !== 'application/pdf') {
+    throw new Error('Packed CLI inspect command did not report valid PDF metadata');
+  }
   const requestPath = path.join(temporary, 'request.json');
   writeFileSync(requestPath, JSON.stringify({
     protocolVersion: 2,

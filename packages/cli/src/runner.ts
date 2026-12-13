@@ -3,29 +3,29 @@ import process from 'node:process';
 
 import { agentLoop } from '@open-ocr/engine/agentLoop';
 import type { AgentMemory, AgentStep } from '@open-ocr/engine/agentTypes';
+import { normalizeModelMarkdown, sectionsToMarkdown } from '@open-ocr/engine/gemini/markdown';
 import type { ExtractedContent, ExtractionInstruction } from '@open-ocr/engine/gemini/types';
 import {
   extractPresetWithProvider,
   extractStructuredWithProvider,
   extractTextWithProvider,
+  geminiRequestApiKey,
   providerAgentLoop,
   providerDefaultBaseUrl,
-  geminiRequestApiKey,
   providerRequestHeaders,
   type ProviderExecutionContext,
 } from '@open-ocr/engine/providers';
+import type { MediaInput } from '@open-ocr/engine/shared';
 import { escapeMarkdown, getExtractionPreset } from '@open-ocr/engine/templates';
-import { normalizeModelMarkdown, sectionsToMarkdown } from '@open-ocr/engine/gemini/markdown';
 import { asCliExitError } from './errors';
-import { readAndValidateInput } from './inputs';
-import { nodeRegionCropper } from './nodeRegionCropper';
-import { agentProgressMessage, normalizeAgentProgressText, OcrJobService, modeFingerprint } from './ocrJobService';
-import { assertCustomSchemaOutput } from './schema';
+import { assertPagesWithinDocument, readAndValidateInput } from './inputs';
+import { agentProgressMessage, modeFingerprint, normalizeAgentProgressText, OcrJobService } from './ocrJobService';
 import { primaryArtifact } from './output';
 import type { OcrJobEventSink } from './protocol';
-import { providerRuntimeConfig } from './providerRuntime';
-import { writeStdout as writeProcessStdout } from './stdout';
 import { runWithProviderRetries } from './providerRetries';
+import { providerRuntimeConfig } from './providerRuntime';
+import { assertCustomSchemaOutput } from './schema';
+import { writeStdout as writeProcessStdout } from './stdout';
 import type {
   AgenticExtractionResult,
   BatchSummary,
@@ -35,33 +35,14 @@ import type {
   ResolvedInput,
 } from './types';
 
-/**
- * The Markdown artifact for a simple-mode result. Markdown mode always carries
- * the model's own Markdown (preserved, see `normalizeModelMarkdown`); a JSON
- * answer without one is rebuilt from its sections at their recorded levels.
- */
+export { modeFingerprint };
+
 export function extractedContentToMarkdown(result: ExtractedContent): string {
-  if (result.markdown?.trim()) return normalizeModelMarkdown(result.markdown);
-  return sectionsToMarkdown(result);
+  return result.markdown?.trim() ? normalizeModelMarkdown(result.markdown) : sectionsToMarkdown(result);
 }
 
-function recordName(value: unknown): unknown {
-  return typeof value === 'object' && value !== null ? (value as { name?: unknown }).name : undefined;
-}
+const unitInterval = (value: number): number => (Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0);
 
-function unitInterval(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(1, Math.max(0, value));
-}
-
-/**
- * Project the engine's memory onto the protocol's `agenticResult` shape.
- *
- * The memory is an engine-internal type: it carries session IDs, timestamps
- * and the raw processing history, and it changes with the engine. Writing it
- * verbatim made that internal type the JSON artifact contract. The trace is
- * still available as the `agent-steps` artifact under `contentFormat: "all"`.
- */
 export function agenticExtractionResult(memory: AgentMemory): AgenticExtractionResult {
   const fields = Object.fromEntries(
     Object.entries(memory.extractedFields).map(([name, field]) => [name, {
@@ -70,9 +51,6 @@ export function agenticExtractionResult(memory: AgentMemory): AgenticExtractionR
       ...(field.isValid !== undefined ? { valid: field.isValid } : {}),
       ...(field.validationMessage !== undefined ? { validationMessage: field.validationMessage } : {}),
       ...(field.validation_rule !== undefined ? { validationRule: field.validation_rule } : {}),
-      // Exactly the published region keys: the engine already returns a fresh
-      // region, but a model-added key here would break the result schema
-      // after the paid run, so the projection does not rely on it.
       ...(field.location !== undefined ? {
         location: {
           page: field.location.page,
@@ -92,8 +70,6 @@ export function agenticExtractionResult(memory: AgentMemory): AgenticExtractionR
     specialFeatures: [...memory.documentAnalysis.specialFeatures],
     confidence: unitInterval(memory.confidence),
     iterations: Math.max(0, Math.trunc(memory.currentIteration)),
-    // The loop sets a terminal reason on every exit; a missing one is treated
-    // as the loop always treated it, as a run that ran to completion.
     stopReason: memory.stopReason ?? 'succeeded',
     fields,
   };
@@ -111,93 +87,68 @@ function agenticResultToMarkdown(result: AgenticExtractionResult): string {
     '',
     '## Fields',
     '',
+    ...(fields.length === 0
+      ? ['- None']
+      : fields.map(([name, field]) => `- **${escapeMarkdown(name)}**: ${escapeMarkdown(String(field.value))} (${Math.round(field.confidence * 100)}%)`)),
   ];
-  if (fields.length === 0) lines.push('- None');
-  for (const [name, field] of fields) {
-    // Field names and values are model output: escaped like template-mode
-    // cells, so a value carrying "\n# Injected" cannot open a heading.
-    lines.push(`- **${escapeMarkdown(name)}**: ${escapeMarkdown(String(field.value))} (${Math.round(field.confidence * 100)}%)`);
-  }
   return lines.join('\n');
 }
 
 function appendAgentTrace(steps: AgentStep[], step: AgentStep): void {
-  const previous = steps.at(-1);
+  const prev = steps.at(-1);
   if (
-    step.delta
-    && previous?.delta
-    && previous.type === step.type
-    && previous.source === step.source
-    && previous.id === step.id
-    && !previous.functionCall
-    && !step.functionCall
+    step.delta && prev?.delta && prev.type === step.type && prev.source === step.source
+    && prev.id === step.id && !prev.functionCall && !step.functionCall
   ) {
-    previous.content += step.content;
+    prev.content += step.content;
     return;
   }
   steps.push({ ...step });
-}
-
-function finalizeAgentTrace(steps: AgentStep[]): AgentStep[] {
-  for (const step of steps) {
-    // Deltas are coalesced while the run is live. Once the document is
-    // terminal, the retained artifact contains completed text steps rather
-    // than an orphaned `in_progress` stream with no future event to close it.
-    if (step.delta) delete step.delta;
-  }
-  return steps;
 }
 
 async function runAgentic(
   input: ResolvedInput,
   dataUrl: string,
   pageCount: number,
+  pages: readonly MediaInput[] | undefined,
   options: ResolvedCliOptions,
   signal: AbortSignal,
   onStep: (step: AgentStep) => void,
   runtime: ProviderExecutionContext,
   budgetDeadline: number,
 ): Promise<OcrArtifacts> {
+  const { nodeRegionCropper } = await import('./nodeRegionCropper');
   const config = providerRuntimeConfig(options, runtime);
-  // Measured from the document's own deadline, not restarted here, so the
-  // agent stops first and keeps its partial fields (see agentBudgetDeadline).
-  const maxDurationMs = Math.max(1, budgetDeadline - Date.now());
   const loopConfig = {
     maxIterations: options.maxIterations,
     confidenceThreshold: options.confidenceThreshold,
     maxTokens: options.maxTokens,
-    maxDurationMs,
+    maxDurationMs: Math.max(1, budgetDeadline - Date.now()),
     throwOnFailure: true,
-    // Read when the input was validated: the PDF page count, 1 for an image.
-    pageCount,
+    pageCount: pages?.length ?? pageCount,
+    ...(options.instructions.length > 0 ? { instructions: options.instructions.join('\n') } : {}),
+    ...(pages?.length ? { pages } : {}),
   };
-  const generator = options.provider === 'gemini' ? agentLoop(
-    { name: input.name, type: input.mimeType },
-    dataUrl,
-    {
-      apiKey: geminiRequestApiKey(options),
-      model: options.model,
-      thinkingConfig: { level: options.thinking, includeThoughts: options.includeThoughts },
-      progress: options.progress,
-      baseUrl: options.gateway === 'cloudflare' || options.baseUrl !== providerDefaultBaseUrl('gemini')
-        ? options.baseUrl
-        : undefined,
-      headers: options.gateway === 'cloudflare' ? providerRequestHeaders(config) : undefined,
-      abortSignal: signal,
-      regionCropper: nodeRegionCropper,
-      runtime,
-    },
-    loopConfig,
-  ) : providerAgentLoop(
-    { name: input.name, type: input.mimeType },
-    dataUrl,
-    config,
-    loopConfig,
-    nodeRegionCropper,
-    signal,
-  );
-  // Live deltas belong to the event stream. Retain a compact, lossless trace
-  // only when the caller explicitly requested the `all` artifact set.
+  const generator = options.provider === 'gemini'
+    ? agentLoop(
+        { name: input.name, type: input.mimeType },
+        dataUrl,
+        {
+          apiKey: geminiRequestApiKey(options),
+          model: options.model,
+          thinkingConfig: { level: options.thinking, includeThoughts: options.includeThoughts },
+          progress: options.progress,
+          baseUrl: options.gateway === 'cloudflare' || options.baseUrl !== providerDefaultBaseUrl('gemini')
+            ? options.baseUrl : undefined,
+          headers: options.gateway === 'cloudflare' ? providerRequestHeaders(config) : undefined,
+          abortSignal: signal,
+          regionCropper: nodeRegionCropper,
+          runtime,
+        },
+        loopConfig,
+      )
+    : providerAgentLoop({ name: input.name, type: input.mimeType }, dataUrl, config, loopConfig, nodeRegionCropper, signal);
+
   const steps: AgentStep[] | undefined = options.format === 'all' ? [] : undefined;
   let state = await generator.next();
   while (!state.done) {
@@ -209,11 +160,14 @@ async function runAgentic(
   if (memory.stopReason === 'failed' || memory.stopReason === 'cancelled') {
     throw new Error(`Agentic OCR ${memory.stopReason}`);
   }
+  if (steps) {
+    for (const step of steps) if (step.delta) delete step.delta;
+  }
   const result = agenticExtractionResult(memory);
   return {
     markdown: agenticResultToMarkdown(result),
     json: result,
-    ...(steps ? { agentSteps: finalizeAgentTrace(steps) } : {}),
+    ...(steps ? { agentSteps: steps } : {}),
   };
 }
 
@@ -225,18 +179,24 @@ async function extractOnce(
   runtime: ProviderExecutionContext,
   budgetDeadline: number,
 ): Promise<OcrArtifacts> {
-  const { dataUrl, pageCount } = await readAndValidateInput(input);
+  const { bytes, dataUrl, pageCount } = await readAndValidateInput(input);
+  let pages: MediaInput[] | undefined;
+  if (options.selectedPages?.length) {
+    assertPagesWithinDocument(options.selectedPages, pageCount, input.displayPath);
+    if (input.mimeType === 'application/pdf') {
+      const { renderPdfPages } = await import('./nodeRegionCropper');
+      pages = await renderPdfPages(bytes, options.selectedPages, signal);
+    }
+  }
   const clientConfig = providerRuntimeConfig(options, runtime);
+  const instructions: ExtractionInstruction[] | undefined = options.instructions.length > 0
+    ? options.instructions.map((prompt) => ({ prompt }))
+    : undefined;
 
   if (options.mode === 'template') {
     const result = await extractPresetWithProvider(
-      dataUrl,
-      input.mimeType,
-      input.name,
-      clientConfig,
-      getExtractionPreset(options.preset!),
-      signal,
-      { maxTokens: options.maxTokens },
+      dataUrl, input.mimeType, input.name, clientConfig, getExtractionPreset(options.preset!), signal,
+      { maxTokens: options.maxTokens, instructions, pages },
     );
     return {
       markdown: result.markdown,
@@ -247,34 +207,18 @@ async function extractOnce(
     };
   }
   if (options.mode === 'agentic') {
-    return runAgentic(input, dataUrl, pageCount, options, signal, onStep, runtime, budgetDeadline);
+    return runAgentic(input, dataUrl, pageCount, pages, options, signal, onStep, runtime, budgetDeadline);
   }
-
-  const instructions: ExtractionInstruction[] = options.instructions.map((prompt) => ({ prompt }));
   if (options.customSchema) {
     const result = await extractStructuredWithProvider(
-      dataUrl,
-      input.mimeType,
-      input.name,
-      clientConfig,
-      options.customSchema,
-      instructions.length > 0 ? instructions : undefined,
-      {
-        detectImages: options.detectImages,
-        detectMathEquations: options.detectMath,
-        maxTokens: options.maxTokens,
-        abortSignal: signal,
-      },
+      dataUrl, input.mimeType, input.name, clientConfig, options.customSchema, instructions,
+      { detectImages: options.detectImages, detectMathEquations: options.detectMath, maxTokens: options.maxTokens, abortSignal: signal, pages },
     );
     assertCustomSchemaOutput(options.customSchema, result);
     return { json: result };
   }
   const result = await extractTextWithProvider(
-    dataUrl,
-    input.mimeType,
-    input.name,
-    clientConfig,
-    instructions.length > 0 ? instructions : undefined,
+    dataUrl, input.mimeType, input.name, clientConfig, instructions,
     {
       outputFormat: options.format === 'json' ? 'json' : 'markdown',
       structuredOutput: options.format === 'json',
@@ -282,6 +226,7 @@ async function extractOnce(
       detectMathEquations: options.detectMath,
       maxTokens: options.maxTokens,
       abortSignal: signal,
+      pages,
     },
   );
   return { markdown: extractedContentToMarkdown(result), json: result };
@@ -302,11 +247,8 @@ async function extractWithRetries(
       try {
         return await extractOnce(input, options, attemptSignal, onStep, runtime, budgetDeadline);
       } catch (error) {
-        // A malformed model answer (not JSON, wrong shape, no text) is typed
-        // OUTPUT_INVALID by the engine. Typing it here as well lets --retries
-        // re-ask the model, exactly as for a --schema mismatch, instead of the
-        // retry layer treating it as an unknown provider error.
-        if (recordName(error) === 'OcrError' && (error as { type?: unknown }).type === 'OUTPUT_INVALID') {
+        if (typeof error === 'object' && error !== null && (error as { name?: unknown; type?: unknown }).name === 'OcrError'
+          && (error as { type?: unknown }).type === 'OUTPUT_INVALID') {
           throw asCliExitError(error, 1);
         }
         throw error;
@@ -317,29 +259,20 @@ async function extractWithRetries(
   return { artifacts: result.value, attempts: result.attempts };
 }
 
-export { modeFingerprint };
-
 function statusLine(index: number, total: number, result: OcrJobResult): string {
   const seconds = (result.durationMs / 1000).toFixed(1);
   const icon = result.status === 'succeeded' ? '✓' : result.status === 'partial' ? '~' : result.status === 'skipped' ? '↷' : '✗';
   const destinations = result.outputFiles ?? result.plannedOutputFiles;
-  const destination = destinations?.length
-    ? ` → ${destinations.join(', ')}`
-    : result.skipReason === 'validated' ? ' → stdout' : '';
-  const reason = result.skipReason === 'validated'
-    ? ' — validated (dry run)'
-    : result.skipReason === 'resumed' ? ' — unchanged (resume)' : '';
+  const destination = destinations?.length ? ` → ${destinations.join(', ')}` : result.skipReason === 'validated' ? ' → stdout' : '';
+  const reason = result.skipReason === 'validated' ? ' — validated (dry run)' : result.skipReason === 'resumed' ? ' — unchanged (resume)' : '';
   const code = result.errorDetails?.code ? ` [${result.errorDetails.code}]` : '';
   const error = result.error ? ` —${code} ${result.error}` : '';
-  const partial = result.partialReason
-    ? ` — partial: ${result.partialReason}${result.nextAction ? `; next: ${result.nextAction}` : ''}`
-    : '';
+  const partial = result.partialReason ? ` — partial: ${result.partialReason}${result.nextAction ? `; next: ${result.nextAction}` : ''}` : '';
   const hint = result.errorDetails?.hint ? `\n    hint: ${result.errorDetails.hint}` : '';
-  // Warnings quote model output; strip terminal control sequences first.
   const warnings = (result.warnings ?? [])
-    .map((warning) => normalizeAgentProgressText(warning))
-    .filter((warning): warning is string => warning !== undefined)
-    .map((warning) => `\n    warning: ${warning}`)
+    .map((w) => normalizeAgentProgressText(w))
+    .filter((w): w is string => w !== undefined)
+    .map((w) => `\n    warning: ${w}`)
     .join('');
   return `[${index}/${total}] ${icon} ${result.input.displayPath}${destination} (${seconds}s)${reason}${partial}${error}${hint}${warnings}`;
 }
@@ -347,13 +280,7 @@ function statusLine(index: number, total: number, result: OcrJobResult): string 
 interface BatchRuntime {
   runId?: string;
   abortController: AbortController;
-  /**
-   * Receives every protocol v2 lifecycle event. `extract --jsonl` supplies a
-   * sink that writes each event to stdout, so the direct CLI and `run` speak
-   * one dialect; the sink's owner also owns the stream's terminal record.
-   */
   eventSink?: OcrJobEventSink;
-  /** Warnings raised before the batch (ignored flags, discovery skips). */
   priorWarnings?: readonly string[];
   writeStdout?: (text: string) => void | Promise<void>;
   writeStderr?: (text: string) => void;
@@ -370,8 +297,7 @@ export async function runBatch(
 ): Promise<BatchSummary> {
   const writeStdout = runtime.writeStdout ?? writeProcessStdout;
   const writeStderr = runtime.writeStderr ?? ((text: string) => process.stderr.write(text));
-  const service = createOcrJobService();
-  const { summary } = await service.run(inputs, options, {
+  const { summary } = await createOcrJobService().run(inputs, options, {
     runId: runtime.runId ?? randomUUID(),
     abortController: runtime.abortController,
     eventSink: runtime.eventSink,
@@ -383,8 +309,6 @@ export async function runBatch(
       }
     },
     onDocumentResult: (index, total, result): void => {
-      // --quiet silences progress, never an outcome the caller has to act on:
-      // without --jsonl this line is the only report a failure gets.
       const needsAttention = result.status === 'failed' || result.status === 'partial';
       if (!options.quiet || (needsAttention && !options.jsonl)) {
         writeStderr(`${statusLine(index, total, result)}\n`);

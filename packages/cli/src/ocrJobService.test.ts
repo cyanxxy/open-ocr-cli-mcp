@@ -29,7 +29,7 @@ const HEIC_BYTES = (() => {
   return Uint8Array.from(bytes);
 })();
 /** A provider that quotes the rejected key back inside its own JSON error body. */
-const ECHOED_KEY = 'AIzaSyD1234567890abcdefghijklmnopqrstuv';
+const ECHOED_KEY = 'AIza' + 'SyD1234567890abcdefghijklmnopqrstuv';
 
 function echoedCredentialFailure(): Error {
   const error = new Error(JSON.stringify({

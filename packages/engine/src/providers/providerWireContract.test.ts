@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createChatCompletion, type OpenAITool } from './openaiCompatible';
-import { resetProviderRequestPolicy } from './requestPolicy';
+import { createProviderExecutionContext, getProviderUsage } from './runtime';
 import type { ProviderId, ProviderRuntimeConfig } from './types';
-import { getProviderUsage, resetProviderUsage } from './usage';
 
 const BASE_URLS: Record<ProviderId, string> = {
   gemini: 'https://generativelanguage.googleapis.com',
@@ -21,13 +20,10 @@ function config(provider: ProviderId, model: string): ProviderRuntimeConfig {
     apiKeyEnv: 'KEY',
     model,
     baseUrl: BASE_URLS[provider],
+    runtime: createProviderExecutionContext(),
   };
 }
 
-beforeEach(() => {
-  resetProviderUsage();
-  resetProviderRequestPolicy();
-});
 afterEach(() => vi.unstubAllGlobals());
 
 async function wireBody(
@@ -231,12 +227,13 @@ describe('Kimi streaming usage', () => {
       status: 200,
       headers: { 'content-type': 'text/event-stream' },
     })));
-    const result = await createChatCompletion(config('kimi', 'kimi-k3.1-pro'), {
+    const cfg = config('kimi', 'kimi-k3.1-pro');
+    const result = await createChatCompletion(cfg, {
       messages: [{ role: 'user', content: 'Extract' }],
       maxTokens: 64,
       onDelta: () => undefined,
     });
     expect(result.text).toBe('done');
-    expect(getProviderUsage()).toMatchObject({ requests: 1, totalTokens: 466 });
+    expect(getProviderUsage(cfg.runtime)).toMatchObject({ requests: 1, totalTokens: 466 });
   });
 });

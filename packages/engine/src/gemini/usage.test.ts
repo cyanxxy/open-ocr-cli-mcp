@@ -1,12 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import { createProviderExecutionContext } from '../providers/runtime';
-import { getGeminiUsage, recordGeminiInteractionUsage, recordGeminiUsage, resetGeminiUsage } from './usage';
+import { createProviderExecutionContext, getProviderUsage } from '../providers/runtime';
+import { recordGeminiUsage } from './index';
 
 describe('Gemini usage accumulator', () => {
-  beforeEach(() => resetGeminiUsage());
-
   it('combines generateContent and Interactions token metadata', () => {
+    const runtime = createProviderExecutionContext();
     recordGeminiUsage({
       usageMetadata: {
         promptTokenCount: 100,
@@ -14,7 +13,7 @@ describe('Gemini usage accumulator', () => {
         thoughtsTokenCount: 5,
         totalTokenCount: 125,
       },
-    }, 'gemini-3.5-flash-lite');
+    }, 'gemini-3.5-flash-lite', runtime);
     recordGeminiUsage({
       usage: {
         total_input_tokens: 50,
@@ -22,9 +21,9 @@ describe('Gemini usage accumulator', () => {
         total_tool_use_tokens: 4,
         total_tokens: 64,
       },
-    }, 'gemini-3.5-flash-lite');
+    }, 'gemini-3.5-flash-lite', runtime);
 
-    expect(getGeminiUsage()).toEqual({
+    expect(getProviderUsage(runtime)).toEqual({
       requests: 2,
       inputTokens: 150,
       outputTokens: 30,
@@ -38,20 +37,22 @@ describe('Gemini usage accumulator', () => {
   });
 
   it('ignores responses without usage metadata', () => {
-    recordGeminiUsage({ text: 'no metadata' });
-    expect(getGeminiUsage().requests).toBe(0);
+    const runtime = createProviderExecutionContext();
+    recordGeminiUsage({ text: 'no metadata' }, undefined, runtime);
+    expect(getProviderUsage(runtime).requests).toBe(0);
   });
 
   it('accepts the current shared UsageMetadata output-token field', () => {
+    const runtime = createProviderExecutionContext();
     recordGeminiUsage({
       usageMetadata: {
         promptTokenCount: 10,
         responseTokenCount: 4,
         totalTokenCount: 14,
       },
-    }, 'gemini-3.8-flash');
+    }, 'gemini-3.8-flash', runtime);
 
-    expect(getGeminiUsage()).toMatchObject({
+    expect(getProviderUsage(runtime)).toMatchObject({
       requests: 1,
       inputTokens: 10,
       outputTokens: 4,
@@ -60,6 +61,7 @@ describe('Gemini usage accumulator', () => {
   });
 
   it('bills tool-use tokens as input, which Gemini reports apart from the prompt', () => {
+    const runtime = createProviderExecutionContext();
     recordGeminiUsage({
       usage: {
         total_input_tokens: 100,
@@ -67,8 +69,8 @@ describe('Gemini usage accumulator', () => {
         total_tool_use_tokens: 50,
         total_tokens: 175,
       },
-    }, 'gemini-3.5-flash-lite');
-    expect(getGeminiUsage()).toMatchObject({
+    }, 'gemini-3.5-flash-lite', runtime);
+    expect(getProviderUsage(runtime)).toMatchObject({
       inputTokens: 100,
       outputTokens: 25,
       toolTokens: 50,
@@ -82,7 +84,7 @@ describe('Gemini usage accumulator', () => {
     // Interactions URL-context usage: total_tokens is the sum of all four
     // counts, so the 10309 tool-use tokens are not inside total_input_tokens.
     const runtime = createProviderExecutionContext({ maxCostUsd: 0.01 });
-    recordGeminiInteractionUsage({
+    recordGeminiUsage({
       usage: {
         total_input_tokens: 27,
         total_tool_use_tokens: 10309,

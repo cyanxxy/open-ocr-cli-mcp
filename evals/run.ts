@@ -429,6 +429,7 @@ async function main() {
     cloudflareByok,
     cloudflareByokAlias: process.env.CLOUDFLARE_AI_GATEWAY_BYOK_ALIAS,
     cloudflareProvider: process.env.CLOUDFLARE_AI_GATEWAY_PROVIDER,
+    runtime: createProviderExecutionContext(),
     ...tokenPrices,
   };
 

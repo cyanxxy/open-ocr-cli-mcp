@@ -77,9 +77,12 @@ need no MCP support.
 | Tool | What it does |
 | --- | --- |
 | `ocr_capabilities` | Providers, models, modes, schemas, and limits. Call it first. |
+| `ocr_inspect` | Inspect local or base64 files (MIME, dimensions, PDF pages, SHA-256) |
+| `ocr_status` | Audit an existing batch output directory |
+| `ocr_doctor` | Check local config, Node runtime, and credential availability |
 | `ocr_extract` | Extract files as Markdown, a preset, or a custom schema |
 | `ocr_run_agentic` | Iterative field extraction with regional re-reads |
-| `ocr_web` | Extract content from public URLs |
+| `ocr_web` | Extract content from public URLs (Markdown, JSON, or custom schema) |
 | `ocr_read_artifact` | Read a saved result in bounded chunks |
 
 The server's working directory (Claude Code's launch directory, or Codex's
@@ -114,7 +117,10 @@ open-ocr-cli extract contract.pdf --mode agentic --format json
 # resume (finished documents are skipped, and the $2 cap counts every run)
 open-ocr-cli extract ./scans --output ./ocr --max-cost 2
 
-# Public web pages
+# Selected pages from a large PDF
+open-ocr-cli extract report.pdf --pages 1-3,10
+
+# Public web pages (optionally with a custom JSON Schema)
 open-ocr-cli web https://example.com/pricing
 
 # Check the plan without a key or any request
@@ -130,9 +136,9 @@ stale locks. Output names never start with a dot or match an agent
 instruction file: `.mcp.png` is written as `_.mcp.md`, `CLAUDE.png` as
 `CLAUDE.ocr.md`.
 
-Other commands: `init` (guided config), `doctor` (environment check),
-`status` (inspect a batch), `models`, `providers`, `presets`. Run any command
-with `--help`.
+Other commands: `inspect` (local file metadata without credentials), `init`
+(guided config), `doctor` (environment check), `status` (inspect a batch),
+`models`, `providers`, `presets`. Run any command with `--help`.
 
 ### For agents and scripts
 
@@ -179,8 +185,9 @@ reasoning effort only when you choose one with `--thinking`.
 ## Installation
 
 Requires Node.js 22.13+ or 24+. CI tests Node.js 22, 24, and 26. Upgrading from
-4.x: Node.js 20 is no longer supported, and a few setups now behave differently;
-see [5.0.0 in the changelog](CHANGELOG.md#500---2026-11-22).
+5.x: `--force-unlock` and a few legacy fallbacks were removed; see
+[6.0.0 in the changelog](CHANGELOG.md#600---2026-12-13). Upgrading from 4.x:
+also see [5.0.0](CHANGELOG.md#500---2026-11-22).
 
 **npm**
 
@@ -199,7 +206,7 @@ docker run --rm -e GEMINI_API_KEY -v "$PWD:/work" \
 **GitHub Actions**
 
 ```yaml
-- uses: cyanxxy/open-ocr-cli-mcp@v5
+- uses: cyanxxy/open-ocr-cli-mcp@v6
   env:
     GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
   with:

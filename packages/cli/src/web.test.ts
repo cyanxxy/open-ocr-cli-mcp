@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -172,5 +173,36 @@ describe('CLI Web OCR', () => {
       kind: 'markdown',
       mediaType: 'text/markdown',
     }]);
+  });
+
+  it('rejects a directory output path even when --overwrite is set', async () => {
+    const dirTarget = path.join(directory, 'existing-dir');
+    await mkdir(dirTarget);
+    await expect(assertWebOutputAvailable('existing-dir', directory, true)).rejects.toMatchObject({
+      code: 'OUTPUT_CONFLICT',
+      category: 'output',
+    });
+  });
+
+  it('renders structuredData when web custom schema extraction returns JSON', () => {
+    const structured = { structuredData: { title: 'Spec', count: 3 } };
+    expect(JSON.parse(renderWebResult(structured, 'individual', 'json'))).toEqual({ title: 'Spec', count: 3 });
+    expect(renderWebResult(structured, 'individual', 'markdown')).toContain('```json');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO passed to web --file without blocking', async () => {
+    const fifo = path.join(directory, 'urls.fifo');
+    execFileSync('mkfifo', [fifo]);
+    await expect(resolveWebUrls([], 'urls.fifo', directory)).rejects.toThrow('URL list path is not a file: urls.fifo');
+  });
+
+  it('tracks explicit maxTokens instead of treating 32768 as unset', () => {
+    const defaultGemini = resolveCliOptions({}, {}, directory);
+    expect(defaultGemini.maxTokensExplicit).toBe(false);
+    const explicit32k = resolveCliOptions({ maxTokens: '32768' }, {}, directory);
+    expect(explicit32k.maxTokens).toBe(32768);
+    expect(explicit32k.maxTokensExplicit).toBe(true);
+    const defaultKimi = resolveCliOptions({ provider: 'kimi' }, {}, directory);
+    expect(defaultKimi.maxTokensExplicit).toBe(false);
   });
 });

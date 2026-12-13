@@ -37,6 +37,24 @@
           {
             "type": "object",
             "additionalProperties": false,
+            "required": ["type", "data", "mimeType"],
+            "properties": {
+              "type": { "const": "base64" },
+              "data": { "type": "string", "minLength": 1, "maxLength": 7000000 },
+              "mimeType": {
+                "enum": ["application/pdf", "image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif"]
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "pattern": "^[^./\\\\\\u0000-\\u001f\\u007f][^/\\\\\\u0000-\\u001f\\u007f]*$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
             "required": ["type", "url"],
             "properties": {
               "type": { "const": "url" },
@@ -66,6 +84,7 @@
         "contentFormat": { "enum": ["markdown", "json", "csv", "all"] },
         "schema": { "type": "object" },
         "schemaPath": { "type": "string", "minLength": 1 },
+        "pages": { "type": "string", "minLength": 1, "maxLength": 256 },
         "instructions": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "thinking": { "enum": ["minimal", "low", "medium", "high", "xhigh", "max"] },
         "progress": { "enum": ["off", "standard", "detailed"] },
@@ -211,8 +230,7 @@
             "not": {
               "anyOf": [
                 { "required": ["preset"] },
-                { "required": ["schema"] },
-                { "required": ["schemaPath"] }
+                { "required": ["pages"] }
               ]
             }
           }

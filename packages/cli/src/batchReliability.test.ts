@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { resolveCliOptions } from './config';
-import { describeDiscoverySkips, discoverInputSet, inputFingerprint } from './inputs';
+import { describeDiscoverySkips, discoverInputSet, inputContentSha256, inputFingerprint } from './inputs';
 import { modeFingerprint, OcrJobService, type OcrDocumentExtractor } from './ocrJobService';
 import {
   BatchOutputLock,
@@ -354,36 +354,7 @@ describe('crash-safe resume', () => {
     expect(third.summary.results[0].skipReason).toBe('resumed');
   });
 
-  it('accepts and upgrades a legacy size/mtime fingerprint once', async () => {
-    const docs = await seedDocs(['old.jpg']);
-    const options = batchOptions();
-    const [input] = (await discoverInputSet([docs], options)).inputs;
-    const out = path.join(directory, 'out');
-    const artifact = path.join(out, 'docs', 'old.md');
-    await mkdir(path.dirname(artifact), { recursive: true });
-    await writeFile(artifact, '# old');
-    await writeFile(path.join(out, '.open-ocr-manifest.json'), JSON.stringify({
-      version: 1,
-      entries: {
-        [input.absolutePath!]: {
-          fingerprint: inputFingerprint(input, modeFingerprint(options)),
-          status: 'succeeded',
-          outputFiles: [artifact],
-          completedAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-    }));
-    const extractDocument = markdownExtractor();
-    const execution = await run(new OcrJobService({ extractDocument }), [docs], options);
-    expect(execution.summary.results[0].skipReason).toBe('resumed');
-    expect(extractDocument).not.toHaveBeenCalled();
-    const manifest = JSON.parse(await readFile(path.join(out, '.open-ocr-manifest.json'), 'utf8')) as {
-      entries: Record<string, ManifestEntry>;
-    };
-    expect(manifest.entries[input.absolutePath!].fingerprintVersion).toBe(2);
-  });
-
-  it('re-extracts a 4.3.0 artifact named like an agent instruction file into the .ocr name', async () => {
+  it('re-extracts an artifact named like an agent instruction file into the .ocr name', async () => {
     const docs = await seedDocs(['CLAUDE.jpg']);
     const options = batchOptions();
     const [input] = (await discoverInputSet([docs], options)).inputs;
@@ -395,7 +366,7 @@ describe('crash-safe resume', () => {
       version: 1,
       entries: {
         [input.absolutePath!]: {
-          fingerprint: inputFingerprint(input, modeFingerprint(options)),
+          fingerprint: inputFingerprint(input, modeFingerprint(options), await inputContentSha256(input)),
           status: 'succeeded',
           outputFiles: [legacy],
           completedAt: '2026-01-01T00:00:00.000Z',
@@ -674,14 +645,15 @@ describe('input discovery', () => {
 
 describe('batch lock ownership', () => {
   it('reclaims a lock whose PID is alive but belongs to a different process', async () => {
-    if (processStartIdentity(1) === undefined) return;
+    const pidOneStart = processStartIdentity(1);
+    if (pidOneStart === undefined) return;
     await writeFile(path.join(directory, '.open-ocr.lock'), JSON.stringify({
       version: 1,
       token: 'reused',
       pid: 1,
       hostname: (await import('node:os')).hostname(),
       startedAt: '2026-01-01T00:00:00.000Z',
-      processStart: 'linux:another-boot:1',
+      processStart: pidOneStart.startsWith('ps-utc:') ? 'ps-utc:1' : 'linux:another-boot:1',
     }));
     const warnings: string[] = [];
     const lock = await BatchOutputLock.acquire(directory, { onWarning: (message) => warnings.push(message) });

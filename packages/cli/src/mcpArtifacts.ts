@@ -23,6 +23,9 @@ export interface McpArtifactChunk {
   eof: boolean;
 }
 
+const sameIdentity = (a: Stats, b: Stats): boolean =>
+  a.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
 /** Only files written by this server may be read through MCP. Never enumerate them. */
 export class McpArtifactRegistry {
   private readonly artifacts = new Map<string, RegisteredArtifact>();
@@ -35,9 +38,6 @@ export class McpArtifactRegistry {
     for (const document of result.documents) {
       for (const artifact of document.artifacts) {
         const uri = pathToFileURL(artifact.path).href;
-        // A resume manifest is user-editable. Its paths cannot grant read
-        // access to arbitrary pre-existing files. A skipped result may reuse
-        // access already granted by a live extraction in this process.
         if (document.status !== 'succeeded' && document.status !== 'partial') {
           if (document.status === 'skipped' && !this.artifacts.has(uri)) {
             warnings.push(`Resumed artifact ${artifact.path} was not written by this MCP process; read it with a local filesystem tool.`);
@@ -45,8 +45,6 @@ export class McpArtifactRegistry {
           continue;
         }
         this.artifacts.delete(uri);
-        // Reopening a replaced FIFO must not block the process. NOFOLLOW and
-        // the later fstat also refuse symlinks and non-regular files.
         try {
           const file = await open(artifact.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
           try {
@@ -61,8 +59,6 @@ export class McpArtifactRegistry {
             await file.close();
           }
         } catch {
-          // A missing/replaced output must not discard other useful output or
-          // tell the client to repeat a successfully billed extraction.
           warnings.push(`MCP could not retain artifact ${artifact.path}; inspect the saved output with a local filesystem tool.`);
         }
       }
@@ -84,14 +80,10 @@ export class McpArtifactRegistry {
     const file = await open(artifact.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const current = await file.stat();
-      const expected = artifact.identity;
-      if (!current.isFile() || current.dev !== expected.dev || current.ino !== expected.ino
-        || current.size !== expected.size || current.mtimeMs !== expected.mtimeMs || current.ctimeMs !== expected.ctimeMs) {
+      if (!sameIdentity(current, artifact.identity)) {
         this.artifacts.delete(uri);
         throw new Error('Artifact changed since OCR completed; use a local filesystem tool to inspect the current file.');
       }
-      // Read one lookahead byte to detect a code point split at the boundary.
-      // Every returned continuation therefore starts on a UTF-8 boundary.
       const buffer = Buffer.alloc(Math.min(maxBytes + 1, current.size - offset));
       const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
       let end = Math.min(bytesRead, maxBytes);
@@ -100,14 +92,12 @@ export class McpArtifactRegistry {
       }
       let text: string;
       try {
-        // Keep a literal BOM: dropping one at the start of a later chunk would
-        // silently change document content when the caller joins the chunks.
         text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, end));
       } catch {
         throw new Error('Artifact is not valid UTF-8 at this offset; use nextOffset from the previous read.');
       }
       const after = await file.stat();
-      if (after.size !== expected.size || after.mtimeMs !== expected.mtimeMs || after.ctimeMs !== expected.ctimeMs) {
+      if (!sameIdentity(after, artifact.identity)) {
         this.artifacts.delete(uri);
         throw new Error('Artifact changed while reading; use a local filesystem tool to inspect the current file.');
       }

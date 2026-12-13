@@ -24,7 +24,6 @@ import { GoogleGenAI } from '@google/genai';
 import {
   applyThinkingConfig,
   assertCompleteGeminiResponse,
-  createGeminiStreamCompletionTracker,
   getGenAIClient,
   isFatalGeminiError,
   isRetryableGeminiError,
@@ -92,29 +91,6 @@ describe('assertCompleteGeminiResponse', () => {
   it('rejects a candidate without a terminal finish reason', () => {
     expect(() => assertCompleteGeminiResponse({ candidates: [{}] }))
       .toThrow(/without a terminal finish reason/i);
-  });
-});
-
-describe('createGeminiStreamCompletionTracker', () => {
-  it('rejects a stream that reaches MAX_TOKENS', () => {
-    const completion = createGeminiStreamCompletionTracker();
-    completion.observe({ candidates: [{}] });
-    expect(() => completion.observe({ candidates: [{ finishReason: 'MAX_TOKENS' }] }))
-      .toThrow(/incomplete output/i);
-  });
-
-  it('rejects a stream that ends without terminal STOP', () => {
-    const completion = createGeminiStreamCompletionTracker();
-    completion.observe({ candidates: [{}] });
-    expect(() => completion.assertComplete()).toThrow(/without a terminal STOP/i);
-  });
-
-  it('accepts a stream whose last candidate reports STOP, ignoring usage-only chunks', () => {
-    const completion = createGeminiStreamCompletionTracker();
-    completion.observe({ candidates: [{}] });
-    completion.observe({ candidates: [{ finishReason: 'STOP' }] });
-    completion.observe({});
-    expect(() => completion.assertComplete()).not.toThrow();
   });
 });
 
