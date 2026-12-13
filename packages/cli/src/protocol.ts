@@ -4,8 +4,8 @@ import path from 'node:path';
 import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 
-import { FILE_CONSTRAINTS } from '@open-ocr/engine/constants';
 import type { AgentStep } from '@open-ocr/engine/agentTypes';
+import { FILE_CONSTRAINTS } from '@open-ocr/engine/constants';
 import type { ThinkingLevel } from '@open-ocr/engine/gemini';
 import {
   PROVIDER_PROFILES,
@@ -14,6 +14,7 @@ import {
   type ProviderId,
   type ProviderUsageSnapshot,
 } from '@open-ocr/engine/providers';
+import { isRecord } from '@open-ocr/engine/shared';
 import { listExtractionPresets } from '@open-ocr/engine/templates';
 import capabilitiesV2Schema from '../schemas/capabilities-v2.schema.json';
 import errorV2Schema from '../schemas/error-v2.schema.json';
@@ -36,18 +37,6 @@ export const OCR_PROTOCOL_SCHEMA_IDS = {
   capabilities: capabilitiesV2Schema.$id,
 } as const;
 
-/**
- * Every bundled schema, addressable by short name, versioned name, and the
- * `$id` URL it declares.
- *
- * The `$id`s are keys because `capabilities` publishes them in `schemas` next
- * to `schemaAccess.networkFetch: false`: an agent is handed a URL it is told
- * not to fetch, so `open-ocr-cli schema <name>` has to accept the identifier
- * capabilities advertised. Keeping the identifier here rather than in the command
- * leaves `capabilities` output untouched — capabilities-v2 is strict and its
- * `schemas` shape is frozen. protocol.test.ts asserts every declared `$id`
- * resolves back to its own schema so the two lists cannot drift.
- */
 export const OCR_PROTOCOL_SCHEMAS = {
   request: requestV2Schema,
   result: resultV2Schema,
@@ -66,14 +55,6 @@ export const OCR_PROTOCOL_SCHEMAS = {
   'https://open-ocr.dev/schemas/capabilities-v2.schema.json': capabilitiesV2Schema,
 } as const;
 
-/**
- * The names `open-ocr-cli schema <name>` accepts, minus the `$id` URLs.
- *
- * Reported back when a lookup misses, so the recovery step is the answer itself
- * rather than another discovery round-trip. The URLs are deliberately omitted:
- * they are long, `capabilities` already publishes them under `schemas`, and an
- * agent that has one does not need this list.
- */
 export const OCR_PROTOCOL_SCHEMA_NAMES: readonly string[] = Object.keys(OCR_PROTOCOL_SCHEMAS)
   .filter((name) => !name.includes('://'));
 
@@ -88,6 +69,13 @@ export interface OcrJobRequestStdinInput {
   mimeType?: string;
 }
 
+export interface OcrJobRequestBase64Input {
+  type: 'base64';
+  data: string;
+  mimeType: string;
+  name?: string;
+}
+
 export interface OcrJobRequestUrlInput {
   type: 'url';
   url: string;
@@ -96,20 +84,11 @@ export interface OcrJobRequestUrlInput {
 export type OcrJobRequestInput =
   | OcrJobRequestPathInput
   | OcrJobRequestStdinInput
+  | OcrJobRequestBase64Input
   | OcrJobRequestUrlInput;
 
-/**
- * True for both spellings of "read this document from stdin".
- *
- * `{ type: 'path', path: '-' }` is the one a caller reaches for by habit, and it
- * is what the job service turns back into a stdin read. Every front end has to
- * agree on that, so the rule lives here rather than being re-derived: the MCP
- * server used to check only `type: 'stdin'` and let `-` through onto the stdio
- * transport it shares with JSON-RPC.
- */
 export function isStdinRequestInput(input: unknown): boolean {
-  if (!isRecord(input)) return false;
-  return input.type === 'stdin' || (input.type === 'path' && input.path === '-');
+  return isRecord(input) && (input.type === 'stdin' || (input.type === 'path' && input.path === '-'));
 }
 
 export type OcrProgressLevel = 'off' | 'standard' | 'detailed';
@@ -132,6 +111,7 @@ export interface OcrJobRequest {
     contentFormat?: CliFormat;
     schema?: Record<string, unknown>;
     schemaPath?: string;
+    pages?: string;
     instructions?: string[];
     thinking?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     progress?: OcrProgressLevel;
@@ -172,6 +152,28 @@ export interface OcrArtifactReference {
   kind: 'markdown' | 'json' | 'csv' | 'agent-steps';
 }
 
+export type OcrProtocolStepKind =
+  | 'runtime'
+  | 'thought_summary'
+  | 'reasoning'
+  | 'model_output'
+  | 'tool_call'
+  | 'tool_result'
+  | 'error';
+
+export interface OcrProtocolStep {
+  kind: OcrProtocolStepKind;
+  status: 'started' | 'in_progress' | 'completed' | 'failed' | 'skipped';
+  stepId?: string;
+  callId?: string;
+  name?: string;
+  text?: string;
+  delta?: boolean;
+  arguments?: Record<string, unknown>;
+  result?: unknown;
+  error?: OcrErrorPayload;
+}
+
 export interface OcrProtocolDocument {
   documentId: string;
   source: string;
@@ -189,16 +191,13 @@ export interface OcrProtocolDocument {
   nextAction?: OcrJobResult['nextAction'];
   artifacts: OcrArtifactReference[];
   plannedArtifacts: OcrArtifactReference[];
+  selectedPages?: number[];
   content?: {
     markdown?: string;
     json?: unknown;
     csv?: string;
     agentSteps?: OcrProtocolStep[];
   };
-  /**
-   * Findings about this document's output: failed validation checks (which make
-   * it `partial`) and non-fatal warnings. Present only when non-empty.
-   */
   warnings?: string[];
   error?: OcrErrorPayload;
 }
@@ -224,14 +223,6 @@ export interface OcrRunResult {
   usage: ProviderUsageSnapshot;
   costLimitUsd?: number;
   costLimitReached: boolean;
-  /**
-   * Everything the run could not honour in full, in the order it was noticed:
-   * request fields the resolved mode does not read, documents a directory scan
-   * passed over, a resume that cannot match, a schema construct the provider
-   * may refuse. Always present, often empty. It exists because the `run` and
-   * MCP surfaces have no other channel an agent reads — stderr is diagnostics
-   * that a host may not forward, and the skill tells agents not to parse it.
-   */
   warnings: string[];
   documents: OcrProtocolDocument[];
 }
@@ -242,7 +233,6 @@ export interface OcrRunFailure {
   ok: false;
   runId: string;
   status: 'failed';
-  /** Warnings raised before the failure, when any were. */
   warnings?: string[];
   error: OcrErrorPayload;
 }
@@ -261,37 +251,13 @@ export type OcrEventType =
   | 'run.completed'
   | 'run.failed';
 
-export type OcrProtocolStepKind =
-  | 'runtime'
-  | 'thought_summary'
-  | 'reasoning'
-  | 'model_output'
-  | 'tool_call'
-  | 'tool_result'
-  | 'error';
-
-export interface OcrProtocolStep {
-  kind: OcrProtocolStepKind;
-  status: 'started' | 'in_progress' | 'completed' | 'failed' | 'skipped';
-  stepId?: string;
-  callId?: string;
-  name?: string;
-  text?: string;
-  delta?: boolean;
-  arguments?: Record<string, unknown>;
-  result?: unknown;
-  error?: OcrErrorPayload;
-}
-
 export interface OcrJobEvent {
   protocolVersion: OcrProtocolVersion;
   type: OcrEventType;
   runId: string;
   sequence: number;
   timestamp: string;
-  /** `run.warning` only: the same text that lands in the result's `warnings`. */
   message?: string;
-  /** `run.failed` only: warnings raised before the run died, when any were. */
   warnings?: string[];
   total?: number;
   provider?: ProviderId;
@@ -304,13 +270,6 @@ export interface OcrJobEvent {
   source?: string;
   step?: OcrProtocolStep;
   document?: OcrProtocolDocument;
-  /**
-   * Present on `run.completed` only, and always the success branch: the event
-   * schema points `result` at `result-v2#/$defs/success`, and a run that failed
-   * reports itself through `run.failed`'s `error` instead. Typing this as the
-   * wider {@link OcrMachineResult} let a failure envelope past the compiler and
-   * into a runtime schema rejection.
-   */
   result?: OcrRunResult;
   error?: OcrErrorPayload;
 }
@@ -322,7 +281,7 @@ export interface OcrCapabilities {
   supportedProtocolVersions: [2];
   cliVersion: string;
   operations: ['extract'];
-  inputKinds: ['path', 'stdin', 'url'];
+  inputKinds: ['path', 'stdin', 'base64', 'url'];
   modes: CliMode[];
   contentFormats: CliFormat[];
   responseFormats: ['json', 'jsonl'];
@@ -331,13 +290,7 @@ export interface OcrCapabilities {
   progressStepKinds: OcrProtocolStepKind[];
   features: string[];
   errorCodes: OcrErrorCode[];
-  exitCodes: {
-    success: 0;
-    incomplete: 1;
-    invalid: 2;
-    interrupted: 130;
-    terminated: 143;
-  };
+  exitCodes: { success: 0; incomplete: 1; invalid: 2; interrupted: 130; terminated: 143 };
   providers: Array<{
     id: ProviderId;
     label: string;
@@ -345,135 +298,75 @@ export interface OcrCapabilities {
     models: string[];
     inputImageMimeTypes?: string[];
     capabilities: ProviderCapabilities;
-    /**
-     * Which `extraction.thinking` levels this route accepts, and what it uses
-     * when the field is omitted.
-     *
-     * Published because the accepted set is narrower than the protocol's own
-     * `thinking` enum and varies per model — Kimi K3 takes LOW/HIGH/MAX, Gemini
-     * 3.8 Flash refuses MINIMAL — and an agent that guessed got a configuration
-     * error it could only have avoided by reading prose. `fallbackLevels`
-     * applies to any model ID not in `byModel`, which is how the profiles that
-     * accept arbitrary upstream IDs are described.
-     */
     reasoning?: {
-      byModel: Record<string, {
-        levels: ThinkingLevel[];
-        defaultLevel: ThinkingLevel;
-      }>;
+      byModel: Record<string, { levels: ThinkingLevel[]; defaultLevel: ThinkingLevel }>;
       fallbackLevels: ThinkingLevel[];
     };
   }>;
-  presets: Array<{
-    id: string;
-    label: string;
-    description: string;
-    outputShape: 'record' | 'table';
-  }>;
+  presets: Array<{ id: string; label: string; description: string; outputShape: 'record' | 'table' }>;
   limits: {
     imageBytes: number;
     pdfBytes: number;
     pdfPages: number;
+    selectedPdfPages: number;
+    inlineBase64Bytes: number;
     customSchemaBytes: number;
     customSchemaDepth: number;
-    /**
-     * Every numeric request bound, so an agent never has to read the request
-     * schema to learn a ceiling. Read from the same table the schema, the MCP
-     * tool schemas, and the option resolver enforce.
-     */
     request: Record<OcrRequestLimitKey, NumericRange>;
   };
   schemas: typeof OCR_PROTOCOL_SCHEMA_IDS;
-  schemaAccess: {
-    command: 'open-ocr-cli schema <name>';
-    packageDirectory: 'schemas';
-    networkFetch: false;
-  };
+  schemaAccess: { command: 'open-ocr-cli schema <name>'; packageDirectory: 'schemas'; networkFetch: false };
 }
 
-const ajv = new Ajv2020({
-  allErrors: true,
-  strict: true,
-  strictRequired: false,
-  // `verbose` attaches the failing subschema and the offending instance to every
-  // error. validationMessage() needs both so it can name the field that broke and
-  // read a union's allowed values straight off the schema instead of repeating
-  // them in a hand-maintained list that would drift.
-  verbose: true,
-});
+const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false, verbose: true });
 addFormats(ajv);
 ajv.addSchema(errorV2Schema);
 ajv.addSchema(resultV2Schema);
+
 function requireValidator<T>(validator: ValidateFunction<T> | undefined, label: string): ValidateFunction<T> {
   if (!validator) throw new Error(`Could not compile the ${label} schema`);
   return validator;
 }
+
 const requestV2Validator: ValidateFunction<OcrJobRequest> = ajv.compile(requestV2Schema);
 const resultV2Validator = requireValidator(ajv.getSchema<OcrMachineResult>(resultV2Schema.$id), 'OCR result v2');
 const eventV2Validator: ValidateFunction<OcrJobEvent> = ajv.compile(eventV2Schema);
 const capabilitiesValidator: ValidateFunction<OcrCapabilities> = ajv.compile(capabilitiesV2Schema);
 
-/** Clauses kept in a validation message before the remainder is summarized. */
 const MAX_VALIDATION_CLAUSES = 4;
-/** Field names listed before an allowed-field list is truncated. */
 const MAX_LISTED_FIELDS = 6;
 
-/**
- * A union whose branches are told apart by one literal-valued property, such as
- * the `type` field that separates path, stdin and URL request inputs.
- */
 interface UnionDiscriminator {
   field: string;
-  /** Allowed values for each branch, indexed by branch position. */
   branchValues: string[][];
-  /** Every allowed value across the union, in branch order. */
   values: string[];
 }
 
-function isSchemaNode(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const schemaProperties = (s: unknown): string[] => (isRecord(s) && isRecord(s.properties) ? Object.keys(s.properties) : []);
+const schemaRequired = (s: unknown): string[] =>
+  (isRecord(s) && Array.isArray(s.required) ? s.required.filter((n): n is string => typeof n === 'string') : []);
 
-function schemaProperties(schema: unknown): string[] {
-  if (!isSchemaNode(schema)) return [];
-  return isSchemaNode(schema.properties) ? Object.keys(schema.properties) : [];
-}
-
-function schemaRequired(schema: unknown): string[] {
-  if (!isSchemaNode(schema)) return [];
-  const required: unknown = schema.required;
-  if (!Array.isArray(required)) return [];
-  return required.filter((name): name is string => typeof name === 'string');
-}
-
-/** The string values a subschema pins a property to, via `const` or `enum`. */
 function schemaLiteralValues(schema: unknown): string[] | undefined {
-  if (!isSchemaNode(schema)) return undefined;
+  if (!isRecord(schema)) return undefined;
   if (typeof schema.const === 'string') return [schema.const];
-  const allowed: unknown = schema.enum;
-  if (!Array.isArray(allowed) || allowed.length === 0) return undefined;
-  const values = allowed.filter((value): value is string => typeof value === 'string');
-  return values.length === allowed.length ? values : undefined;
+  if (!Array.isArray(schema.enum) || schema.enum.length === 0) return undefined;
+  const values = schema.enum.filter((v): v is string => typeof v === 'string');
+  return values.length === schema.enum.length ? values : undefined;
 }
 
-function errorParamString(error: ErrorObject, key: string): string | undefined {
+const paramString = (error: ErrorObject, key: string): string | undefined => {
   const value = (error.params as Record<string, unknown>)[key];
   return typeof value === 'string' ? value : undefined;
-}
+};
 
-/**
- * Find the property that discriminates a union: required by every branch and
- * pinned to a literal in every branch. Returning the values from the schema is
- * what keeps the guidance honest when a branch is added or renamed.
- */
 function unionDiscriminator(branches: unknown[]): UnionDiscriminator | undefined {
   if (branches.length < 2) return undefined;
   for (const field of schemaRequired(branches[0])) {
     const branchValues: string[][] = [];
     for (const branch of branches) {
       if (!schemaRequired(branch).includes(field)) break;
-      const properties = isSchemaNode(branch) ? branch.properties : undefined;
-      const values = schemaLiteralValues(isSchemaNode(properties) ? properties[field] : undefined);
+      const props = isRecord(branch) && isRecord(branch.properties) ? branch.properties : undefined;
+      const values = schemaLiteralValues(props?.[field]);
       if (!values) break;
       branchValues.push(values);
     }
@@ -484,44 +377,29 @@ function unionDiscriminator(branches: unknown[]): UnionDiscriminator | undefined
   return undefined;
 }
 
-/** Render a JSON Pointer instance path as `inputs[0].type`. */
-function instanceLabel(instancePath: string): string {
-  if (!instancePath) return '';
-  return instancePath
+function withInstanceLabel(instancePath: string, clause: string): string {
+  if (!instancePath) return clause;
+  const label = instancePath
     .split('/')
     .slice(1)
-    .map((segment) => segment.replace(/~1/gu, '/').replace(/~0/gu, '~'))
-    .reduce<string>((label, segment) => {
-      if (/^\d+$/u.test(segment)) return `${label}[${segment}]`;
-      return label ? `${label}.${segment}` : segment;
-    }, '');
-}
-
-function withInstanceLabel(instancePath: string, clause: string): string {
-  const label = instanceLabel(instancePath);
+    .map((s) => s.replace(/~1/gu, '/').replace(/~0/gu, '~'))
+    .reduce((acc, seg) => (/^\d+$/u.test(seg) ? `${acc}[${seg}]` : acc ? `${acc}.${seg}` : seg), '');
   return label ? `${label}: ${clause}` : clause;
 }
 
-function fieldList(fields: string[]): string {
-  if (fields.length <= MAX_LISTED_FIELDS) return fields.join(', ');
-  return `${fields.slice(0, MAX_LISTED_FIELDS).join(', ')}, +${fields.length - MAX_LISTED_FIELDS} more`;
-}
-
-function quotedFields(fields: string[]): string {
-  return fields.map((field) => `'${field}'`).join(', ');
-}
+const quoted = (fields: string[]): string => fields.map((f) => `'${f}'`).join(', ');
+const fieldList = (fields: string[]): string =>
+  (fields.length <= MAX_LISTED_FIELDS ? fields.join(', ') : `${fields.slice(0, MAX_LISTED_FIELDS).join(', ')}, +${fields.length - MAX_LISTED_FIELDS} more`);
 
 function unknownFieldClause(fields: string[], allowed: string[]): string {
   const noun = fields.length === 1 ? 'unknown field' : 'unknown fields';
-  const suffix = allowed.length > 0 ? ` — allowed fields: ${fieldList(allowed)}` : '';
-  return `${noun} ${quotedFields(fields)}${suffix}`;
+  return `${noun} ${quoted(fields)}${allowed.length > 0 ? ` — allowed fields: ${fieldList(allowed)}` : ''}`;
 }
 
-/** Turn a single non-union failure into a clause, preferring Ajv's own wording. */
 function keywordClause(error: ErrorObject): string {
   if (error.keyword === 'enum') {
     const allowed: unknown = (error.params as Record<string, unknown>).allowedValues;
-    if (Array.isArray(allowed)) return `must be one of: ${allowed.map((value) => String(value)).join(', ')}`;
+    if (Array.isArray(allowed)) return `must be one of: ${allowed.map(String).join(', ')}`;
   }
   if (error.keyword === 'const') {
     return `must be ${JSON.stringify((error.params as Record<string, unknown>).allowedValue)}`;
@@ -529,278 +407,163 @@ function keywordClause(error: ErrorObject): string {
   return error.message ?? 'is invalid';
 }
 
-/** The branch position an error came from, or undefined if it is not this union's. */
-function unionBranchIndex(unionSchemaPath: string, schemaPath: string): number | undefined {
-  if (!schemaPath.startsWith(`${unionSchemaPath}/`)) return undefined;
-  const [segment] = schemaPath.slice(unionSchemaPath.length + 1).split('/');
-  const index = Number.parseInt(segment, 10);
-  return Number.isInteger(index) ? index : undefined;
-}
-
-/** Collapse every failure recorded against one instance path into few clauses. */
 function instancePathClauses(instancePath: string, group: ErrorObject[]): string[] {
-  const unknownFields: string[] = [];
-  const missingFields: string[] = [];
-  const otherClauses: string[] = [];
-  let allowedFields: string[] = [];
-  for (const error of group) {
-    if (error.keyword === 'additionalProperties') {
-      const field = errorParamString(error, 'additionalProperty');
-      if (field && !unknownFields.includes(field)) unknownFields.push(field);
-      if (allowedFields.length === 0) allowedFields = schemaProperties(error.parentSchema);
-      continue;
+  const unknown: string[] = [];
+  const missing: string[] = [];
+  const other: string[] = [];
+  let allowed: string[] = [];
+  for (const err of group) {
+    if (err.keyword === 'additionalProperties') {
+      const f = paramString(err, 'additionalProperty');
+      if (f && !unknown.includes(f)) unknown.push(f);
+      if (allowed.length === 0) allowed = schemaProperties(err.parentSchema);
+    } else if (err.keyword === 'required') {
+      const f = paramString(err, 'missingProperty');
+      if (f && !missing.includes(f)) missing.push(f);
+    } else {
+      other.push(keywordClause(err));
     }
-    if (error.keyword === 'required') {
-      const field = errorParamString(error, 'missingProperty');
-      if (field && !missingFields.includes(field)) missingFields.push(field);
-      continue;
-    }
-    otherClauses.push(keywordClause(error));
   }
   const clauses: string[] = [];
-  if (unknownFields.length > 0) clauses.push(unknownFieldClause(unknownFields, allowedFields));
-  if (missingFields.length > 0) {
-    const noun = missingFields.length === 1 ? 'missing required field' : 'missing required fields';
-    clauses.push(`${noun} ${quotedFields(missingFields)}`);
+  if (unknown.length > 0) clauses.push(unknownFieldClause(unknown, allowed));
+  if (missing.length > 0) clauses.push(`${missing.length === 1 ? 'missing required field' : 'missing required fields'} ${quoted(missing)}`);
+  clauses.push(...other);
+  return clauses.map((c) => withInstanceLabel(instancePath, c));
+}
+
+function unionClauses(unionError: ErrorObject, branchErrors: ErrorObject[]): string[] {
+  if (branchErrors.length === 0) return [];
+  const branches: unknown[] = Array.isArray(unionError.schema) ? unionError.schema : [];
+  const ip = unionError.instancePath;
+  const disc = unionDiscriminator(branches);
+  const data = isRecord(unionError.data) ? unionError.data : undefined;
+
+  if (disc && data && typeof data[disc.field] === 'string') {
+    const selector = data[disc.field] as string;
+    const matched = disc.branchValues.map((vals, i) => (vals.includes(selector) ? i : -1)).filter((i) => i >= 0);
+    if (matched.length === 1) {
+      const prefix = `${unionError.schemaPath}/${matched[0]}/`;
+      const clauses = validationClauses(branchErrors.filter((e) => e.schemaPath.startsWith(prefix)));
+      if (clauses.length > 0) return clauses;
+    }
+    return [withInstanceLabel(ip, `${disc.field} must be one of: ${disc.values.join(', ')}`)];
   }
-  clauses.push(...otherClauses);
-  return clauses.map((clause) => withInstanceLabel(instancePath, clause));
-}
 
-/**
- * The discriminator is absent but one of the unknown fields carries a value the
- * discriminator would accept — the caller almost certainly used the wrong key.
- * `kind` is the discriminator everywhere else in this protocol, so agents reach
- * for it on inputs too; this is what turns that into a one-read fix.
- */
-function renamedDiscriminatorField(
-  data: Record<string, unknown>,
-  discriminator: UnionDiscriminator,
-  unknownFields: string[],
-): string | undefined {
-  if (data[discriminator.field] !== undefined) return undefined;
-  return unknownFields.find((field) => {
-    const value = data[field];
-    return typeof value === 'string' && discriminator.values.includes(value);
-  });
-}
-
-/** A union of plain type branches, e.g. `string | null`, reads best as one list. */
-function unionTypeNames(unionError: ErrorObject, branchErrors: ErrorObject[]): string[] {
-  const names: string[] = [];
-  for (const error of branchErrors) {
-    if (error.keyword !== 'type' || error.instancePath !== unionError.instancePath) return [];
-    const name = errorParamString(error, 'type');
-    if (!name) return [];
-    if (!names.includes(name)) names.push(name);
+  const knownFields = [...new Set(branches.flatMap(schemaProperties))];
+  const unknownFields = data && knownFields.length > 0 ? Object.keys(data).filter((f) => !knownFields.includes(f)) : [];
+  if (unknownFields.length > 0) {
+    const renamed = disc && data && data[disc.field] === undefined
+      ? unknownFields.find((f) => typeof data[f] === 'string' && disc.values.includes(data[f]))
+      : undefined;
+    if (renamed && disc) {
+      const hint = unknownFields.length === 1 ? `did you mean '${disc.field}'?` : `did you mean '${disc.field}' instead of '${renamed}'?`;
+      return [withInstanceLabel(ip, `${unknownFields.length === 1 ? 'unknown field' : 'unknown fields'} ${quoted(unknownFields)} — ${hint} (${disc.field} must be one of: ${disc.values.join(', ')})`)];
+    }
+    return [withInstanceLabel(ip, unknownFieldClause(unknownFields, knownFields))];
   }
-  return names;
-}
+  if (disc) return [withInstanceLabel(ip, `missing required field '${disc.field}' — must be one of: ${disc.values.join(', ')}`)];
 
-/** The branch that came closest to matching, used when nothing discriminates. */
-function closestBranchErrors(unionError: ErrorObject, branchErrors: ErrorObject[]): ErrorObject[] {
+  const typeNames: string[] = [];
+  if (branchErrors.every((e) => e.keyword === 'type' && e.instancePath === ip && paramString(e, 'type'))) {
+    for (const e of branchErrors) {
+      const t = paramString(e, 'type')!;
+      if (!typeNames.includes(t)) typeNames.push(t);
+    }
+  }
+  if (typeNames.length > 1) return [withInstanceLabel(ip, `must be ${typeNames.join(' or ')}`)];
+
   const byBranch = new Map<number, ErrorObject[]>();
-  for (const error of branchErrors) {
-    const index = unionBranchIndex(unionError.schemaPath, error.schemaPath);
-    if (index === undefined) continue;
-    const bucket = byBranch.get(index);
-    if (bucket) bucket.push(error);
-    else byBranch.set(index, [error]);
+  for (const e of branchErrors) {
+    if (!e.schemaPath.startsWith(`${unionError.schemaPath}/`)) continue;
+    const idx = Number.parseInt(e.schemaPath.slice(unionError.schemaPath.length + 1).split('/')[0], 10);
+    if (Number.isInteger(idx)) {
+      const list = byBranch.get(idx);
+      if (list) list.push(e);
+      else byBranch.set(idx, [e]);
+    }
   }
   let closest: ErrorObject[] = [];
   for (const bucket of byBranch.values()) {
     if (closest.length === 0 || bucket.length < closest.length) closest = bucket;
   }
-  return closest;
-}
-
-/**
- * Reduce a failed union to one actionable clause. Every branch fails whenever a
- * `oneOf` fails, so reporting each branch's complaints buries the real problem.
- */
-function unionClauses(unionError: ErrorObject, branchErrors: ErrorObject[]): string[] {
-  // Branches behind a `$ref` are reported by Ajv under their resolved schema
-  // path rather than beneath the union, so those failures are already in the
-  // error list and the union itself has nothing left to add.
-  if (branchErrors.length === 0) return [];
-  const branches: unknown[] = Array.isArray(unionError.schema) ? unionError.schema : [];
-  const instancePath = unionError.instancePath;
-  const discriminator = unionDiscriminator(branches);
-  const data = isRecord(unionError.data) ? unionError.data : undefined;
-
-  if (discriminator && data) {
-    const selector = data[discriminator.field];
-    if (typeof selector === 'string') {
-      const matched = discriminator.branchValues
-        .map((values, index) => (values.includes(selector) ? index : -1))
-        .filter((index) => index >= 0);
-      // The discriminator names exactly one branch, so only that branch matters.
-      if (matched.length === 1) {
-        const prefix = `${unionError.schemaPath}/${matched[0]}/`;
-        const clauses = validationClauses(branchErrors.filter((error) => error.schemaPath.startsWith(prefix)));
-        if (clauses.length > 0) return clauses;
-      }
-      return [withInstanceLabel(
-        instancePath,
-        `${discriminator.field} must be one of: ${discriminator.values.join(', ')}`,
-      )];
-    }
-  }
-
-  const knownFields = [...new Set(branches.flatMap((branch) => schemaProperties(branch)))];
-  // With no declared properties there is nothing to call an unknown field against.
-  const unknownFields = data && knownFields.length > 0
-    ? Object.keys(data).filter((field) => !knownFields.includes(field))
-    : [];
-  if (unknownFields.length > 0) {
-    const renamed = discriminator && data
-      ? renamedDiscriminatorField(data, discriminator, unknownFields)
-      : undefined;
-    if (renamed && discriminator) {
-      const hint = unknownFields.length === 1
-        ? `did you mean '${discriminator.field}'?`
-        : `did you mean '${discriminator.field}' instead of '${renamed}'?`;
-      const noun = unknownFields.length === 1 ? 'unknown field' : 'unknown fields';
-      return [withInstanceLabel(
-        instancePath,
-        `${noun} ${quotedFields(unknownFields)} — ${hint} (${discriminator.field} must be one of: ${discriminator.values.join(', ')})`,
-      )];
-    }
-    return [withInstanceLabel(instancePath, unknownFieldClause(unknownFields, knownFields))];
-  }
-
-  if (discriminator) {
-    return [withInstanceLabel(
-      instancePath,
-      `missing required field '${discriminator.field}' — must be one of: ${discriminator.values.join(', ')}`,
-    )];
-  }
-
-  const typeNames = unionTypeNames(unionError, branchErrors);
-  if (typeNames.length > 1) return [withInstanceLabel(instancePath, `must be ${typeNames.join(' or ')}`)];
-
-  const closest = closestBranchErrors(unionError, branchErrors);
   const closestClauses = closest.length > 0 ? validationClauses(closest) : [];
-  if (closestClauses.length > 0) return closestClauses;
-  return [withInstanceLabel(instancePath, unionError.message ?? 'is invalid')];
+  return closestClauses.length > 0 ? closestClauses : [withInstanceLabel(ip, unionError.message ?? 'is invalid')];
 }
 
-function compareCodeUnits(left: string, right: string): number {
-  if (left === right) return 0;
-  return left < right ? -1 : 1;
-}
+const cmp = (a: string, b: string): number => (a === b ? 0 : a < b ? -1 : 1);
 
-/**
- * The errors whose instance path equals `path` (or, with `prefix`, starts
- * with it), found by binary search in a list sorted by instance path: the
- * matches are one contiguous run.
- */
-function errorsWithInstancePath(sorted: readonly ErrorObject[], path: string, prefix: boolean): ErrorObject[] {
-  let low = 0;
-  let high = sorted.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (compareCodeUnits(sorted[middle].instancePath, path) < 0) low = middle + 1;
-    else high = middle;
+function errorsWithInstancePath(sorted: readonly ErrorObject[], target: string, prefix: boolean): ErrorObject[] {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cmp(sorted[mid].instancePath, target) < 0) lo = mid + 1;
+    else hi = mid;
   }
   const matches: ErrorObject[] = [];
-  for (let index = low; index < sorted.length; index += 1) {
-    const instancePath = sorted[index].instancePath;
-    if (prefix ? !instancePath.startsWith(path) : instancePath !== path) break;
-    matches.push(sorted[index]);
+  for (let i = lo; i < sorted.length; i += 1) {
+    const ip = sorted[i].instancePath;
+    if (prefix ? !ip.startsWith(target) : ip !== target) break;
+    matches.push(sorted[i]);
   }
   return matches;
 }
 
-/**
- * Build the clause list for a set of Ajv errors, collapsing unions and merging
- * everything else by instance path so each clause names one actionable problem.
- */
 function validationClauses(allErrors: ErrorObject[]): string[] {
-  // An `if` failure only restates that its `then`/`else` branch failed, and that
-  // branch reports itself.
-  const errors = allErrors.filter((error) => error.keyword !== 'if');
-  // Outermost unions first, so a union swallows any nested union beneath it.
-  const unionErrors = errors
-    .filter((error) => error.keyword === 'oneOf' || error.keyword === 'anyOf')
-    .sort((left, right) => left.schemaPath.length - right.schemaPath.length);
+  const errors = allErrors.filter((e) => e.keyword !== 'if');
+  const unions = errors
+    .filter((e) => e.keyword === 'oneOf' || e.keyword === 'anyOf')
+    .sort((a, b) => a.schemaPath.length - b.schemaPath.length);
   const consumed = new Set<ErrorObject>();
   const branchesByUnion = new Map<ErrorObject, ErrorObject[]>();
-  // A union owns only the branch errors of its own instance. Schema paths carry
-  // no array index (every `inputs[i]` union is `#/properties/inputs/items/oneOf`),
-  // so matching on the schema path alone let the first failing item claim
-  // every later item's errors, and scanning every error for every union made a
-  // request with thousands of bad inputs take tens of seconds to describe.
-  const byInstance = [...errors].sort((left, right) => compareCodeUnits(left.instancePath, right.instancePath));
-  const reportedOrder = new Map(errors.map((error, index) => [error, index]));
-  for (const unionError of unionErrors) {
-    if (consumed.has(unionError)) continue;
+  const byInstance = [...errors].sort((a, b) => cmp(a.instancePath, b.instancePath));
+  const order = new Map(errors.map((e, i) => [e, i]));
+
+  for (const u of unions) {
+    if (consumed.has(u)) continue;
     const owned = [
-      ...errorsWithInstancePath(byInstance, unionError.instancePath, false),
-      ...errorsWithInstancePath(byInstance, `${unionError.instancePath}/`, true),
-    ].filter((error) => (
-      error !== unionError
-      && !consumed.has(error)
-      && error.schemaPath.startsWith(`${unionError.schemaPath}/`)
-    ));
-    // Keep Ajv's reporting order, which the clauses are rendered in.
-    owned.sort((left, right) => (reportedOrder.get(left) ?? 0) - (reportedOrder.get(right) ?? 0));
-    for (const error of owned) consumed.add(error);
-    branchesByUnion.set(unionError, owned);
+      ...errorsWithInstancePath(byInstance, u.instancePath, false),
+      ...errorsWithInstancePath(byInstance, `${u.instancePath}/`, true),
+    ]
+      .filter((e) => e !== u && !consumed.has(e) && e.schemaPath.startsWith(`${u.schemaPath}/`))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+    for (const e of owned) consumed.add(e);
+    branchesByUnion.set(u, owned);
   }
 
-  // Emit each union and each instance-path group where its first error appeared.
   const renderers: Array<() => string[]> = [];
-  const groupsByPath = new Map<string, ErrorObject[]>();
-  for (const error of errors) {
-    if (consumed.has(error)) continue;
-    const owned = branchesByUnion.get(error);
+  const groups = new Map<string, ErrorObject[]>();
+  for (const e of errors) {
+    if (consumed.has(e)) continue;
+    const owned = branchesByUnion.get(e);
     if (owned) {
-      renderers.push(() => unionClauses(error, owned));
+      renderers.push(() => unionClauses(e, owned));
       continue;
     }
-    const group = groupsByPath.get(error.instancePath);
-    if (group) {
-      group.push(error);
-      continue;
+    const g = groups.get(e.instancePath);
+    if (g) g.push(e);
+    else {
+      const started = [e];
+      groups.set(e.instancePath, started);
+      renderers.push(() => instancePathClauses(e.instancePath, started));
     }
-    const started = [error];
-    groupsByPath.set(error.instancePath, started);
-    renderers.push(() => instancePathClauses(error.instancePath, started));
   }
   return [...new Set(renderers.flatMap((render) => render()))];
 }
 
-/**
- * Render Ajv failures as a short, single-line, machine-parseable explanation.
- *
- * Validation errors are the CLI's front door for coding agents, so a message
- * has to name the offending field and the fix rather than replay every branch
- * a union tried.
- */
 function validationMessage(errors: ErrorObject[] | null | undefined): string {
   const reported = errors ?? [];
   const collapsed = validationClauses(reported);
   const clauses = collapsed.length > 0
     ? collapsed
-    : [...new Set(reported.map((error) => withInstanceLabel(error.instancePath, error.message ?? 'is invalid')))];
+    : [...new Set(reported.map((e) => withInstanceLabel(e.instancePath, e.message ?? 'is invalid')))];
   if (clauses.length === 0) return 'is invalid';
   const shown = clauses.slice(0, MAX_VALIDATION_CLAUSES);
-  const remaining = clauses.length - shown.length;
-  const message = remaining > 0
-    ? `${shown.join('; ')}; (+${remaining} more ${remaining === 1 ? 'issue' : 'issues'})`
-    : shown.join('; ');
-  return message.replace(/\s+/gu, ' ').trim();
+  const rem = clauses.length - shown.length;
+  const text = rem > 0 ? `${shown.join('; ')}; (+${rem} more ${rem === 1 ? 'issue' : 'issues'})` : shown.join('; ');
+  return text.replace(/\s+/gu, ' ').trim();
 }
 
-/**
- * @param label Human-readable subject of the failure, e.g. `Invalid OCR event`.
- * @param schemaName The `open-ocr-cli schema <name>` argument that prints the
- *   schema this payload failed against. Kept separate from `label` because the
- *   hint names a command to run: interpolating the label produced advice like
- *   "the bundled invalid ocr event v2 schema", naming a schema that does not
- *   exist and that `schema <name>` rejects.
- */
 function assertValid<T>(
   validator: ValidateFunction<T>,
   value: unknown,
@@ -809,13 +572,8 @@ function assertValid<T>(
 ): asserts value is T {
   if (validator(value)) return;
   if (schemaName !== 'request') {
-    // Results, events, and capabilities are the CLI's own output. When one
-    // breaks its contract the defect is here, not in the caller's request or
-    // schema: SCHEMA_INVALID told agents to "fix the request locally".
     throw new CliExitError(`${label}: ${validationMessage(validator.errors)}`, 1, {
-      code: 'INTERNAL',
-      category: 'internal',
-      retryable: false,
+      code: 'INTERNAL', category: 'internal', retryable: false,
     });
   }
   throw new CliExitError(`${label}: ${validationMessage(validator.errors)}`, 2, {
@@ -826,10 +584,6 @@ function assertValid<T>(
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 export interface OcrExtractionSemantics {
   mode?: string;
   preset?: string;
@@ -837,112 +591,56 @@ export interface OcrExtractionSemantics {
   contentFormat?: string;
 }
 
-/**
- * Output shape per shipped preset, the same data `capabilities` publishes.
- *
- * A record-shaped preset extracts one row's worth of fields, so it can never
- * emit CSV. Reading the shape here is what lets that combination be refused
- * before a billed provider call instead of after one.
- */
 const PRESET_OUTPUT_SHAPES: ReadonlyMap<string, 'record' | 'table'> = new Map(
-  listExtractionPresets().map((preset) => [preset.id, preset.outputShape]),
+  listExtractionPresets().map((p) => [p.id, p.outputShape]),
 );
+const TABLE_PRESET_IDS: readonly string[] = [...PRESET_OUTPUT_SHAPES].filter(([, s]) => s === 'table').map(([id]) => id);
 
-const TABLE_PRESET_IDS: readonly string[] = [...PRESET_OUTPUT_SHAPES]
-  .filter(([, shape]) => shape === 'table')
-  .map(([id]) => id);
-
-/**
- * CSV output requires a preset that produces rows.
- *
- * Unknown presets fall through: naming them is the job of the preset lookup,
- * which reports the supported ids. resolveCliOptions states the same rule in
- * flag vocabulary; the two wordings are kept parallel so an agent reading
- * either one learns the same thing.
- */
-function csvPresetShapeError(preset: string): string | undefined {
-  if (PRESET_OUTPUT_SHAPES.get(preset) !== 'record') return undefined;
-  return `OCR extraction.preset ${preset} extracts a single record per document, so it cannot produce CSV rows. `
-    + `Use extraction.contentFormat json or markdown, or a table preset: ${TABLE_PRESET_IDS.join(', ')}.`;
-}
-
-/**
- * Validate compatibility between the output-affecting extraction options.
- *
- * This deliberately accepts strings instead of already-narrowed CLI types so
- * it can validate both a raw protocol request and the effective request after
- * file configuration has been merged.
- */
-export function ocrExtractionSemanticError(
-  extraction: OcrExtractionSemantics,
-): string | undefined {
+export function ocrExtractionSemanticError(extraction: OcrExtractionSemantics): string | undefined {
   const { mode, preset, hasSchema, contentFormat } = extraction;
   const hasPreset = preset !== undefined;
-  if (hasPreset && hasSchema) {
-    return 'OCR extraction.preset cannot be combined with extraction.schema or extraction.schemaPath.';
-  }
-  if (mode === 'template' && !hasPreset) {
-    return 'OCR extraction.preset is required when extraction.mode is template.';
-  }
-  if (hasPreset && mode !== undefined && mode !== 'template') {
-    return 'OCR extraction.preset requires extraction.mode to be template or omitted.';
-  }
-  if (hasSchema && mode !== undefined && mode !== 'simple') {
-    return 'OCR custom schemas require extraction.mode to be simple or omitted.';
-  }
+  if (hasPreset && hasSchema) return 'OCR extraction.preset cannot be combined with extraction.schema or extraction.schemaPath.';
+  if (mode === 'template' && !hasPreset) return 'OCR extraction.preset is required when extraction.mode is template.';
+  if (hasPreset && mode !== undefined && mode !== 'template') return 'OCR extraction.preset requires extraction.mode to be template or omitted.';
+  if (hasSchema && mode !== undefined && mode !== 'simple') return 'OCR custom schemas require extraction.mode to be simple or omitted.';
   if (hasSchema && contentFormat !== undefined && contentFormat !== 'json') {
     return 'OCR custom schemas require extraction.contentFormat to be json or omitted.';
   }
   if (contentFormat === 'csv' && mode !== 'template' && !(mode === undefined && hasPreset)) {
     return 'OCR extraction.contentFormat csv requires template mode and a preset.';
   }
-  if (contentFormat === 'csv' && preset !== undefined) {
-    const shapeError = csvPresetShapeError(preset);
-    if (shapeError) return shapeError;
+  if (contentFormat === 'csv' && preset !== undefined && PRESET_OUTPUT_SHAPES.get(preset) === 'record') {
+    return `OCR extraction.preset ${preset} extracts a single record per document, so it cannot produce CSV rows. `
+      + `Use extraction.contentFormat json or markdown, or a table preset: ${TABLE_PRESET_IDS.join(', ')}.`;
   }
   return undefined;
 }
 
-/**
- * Validate the extraction restrictions that apply when every input is a URL.
- *
- * Fields are `unknown` so this can run before JSON Schema validation on a raw
- * request as well as on the config-merged effective request.
- */
 export function ocrUrlExtractionSemanticError(extraction: {
   mode?: unknown;
   preset?: unknown;
-  hasSchema: boolean;
+  hasSchema?: boolean;
   contentFormat?: unknown;
+  pages?: unknown;
 }): string | undefined {
+  if (extraction.pages !== undefined) return 'OCR extraction.pages is not supported for URL inputs.';
   const unsupportedMode = extraction.mode !== undefined && extraction.mode !== 'simple';
   const unsupportedFormat = extraction.contentFormat !== undefined
     && extraction.contentFormat !== 'markdown'
     && extraction.contentFormat !== 'json';
-  if (unsupportedMode || extraction.preset !== undefined || extraction.hasSchema || unsupportedFormat) {
+  if (unsupportedMode || extraction.preset !== undefined || unsupportedFormat) {
     return 'OCR URL inputs support simple mode with markdown or JSON output only.';
   }
   return undefined;
 }
 
-/**
- * Inline delivery is response-only, so the file-placement fields have nothing
- * to act on.
- *
- * The request schemas already forbid the combination, but a failing `not`
- * keyword renders as `delivery: must NOT be valid`, which names neither field
- * nor the conflict. Catching it here — semantic checks run before schema
- * validation — is what makes the failure self-correcting on `run` and MCP
- * alike, without touching the frozen schemas.
- */
 function deliverySemanticError(delivery: unknown): string | undefined {
   if (!isRecord(delivery) || delivery.mode !== 'inline') return undefined;
-  const conflicting = ['outputDirectory', 'resume'].filter((field) => delivery[field] !== undefined);
+  const conflicting = ['outputDirectory', 'resume'].filter((f) => delivery[f] !== undefined);
   if (conflicting.length === 0) return undefined;
-  const fields = conflicting.map((field) => `delivery.${field}`).join(' and ');
+  const fields = conflicting.map((f) => `delivery.${f}`).join(' and ');
   return `OCR ${fields} cannot be combined with delivery.mode inline: inline delivery returns content in the `
-    + 'response and writes no artifact files. Set delivery.mode to reference to write artifacts to '
-    + `outputDirectory, or drop ${fields}.`;
+    + `response and writes no artifact files. Set delivery.mode to reference to write artifacts to outputDirectory, or drop ${fields}.`;
 }
 
 function requestSemanticError(value: unknown): string | undefined {
@@ -959,39 +657,33 @@ function requestSemanticError(value: unknown): string | undefined {
     }
     const urlInputs = value.inputs.filter((input) => isRecord(input) && input.type === 'url');
     if (urlInputs.length > 0 && urlInputs.length !== value.inputs.length) {
-      return 'OCR URL inputs cannot be mixed with path or stdin inputs.';
+      return 'OCR URL inputs cannot be mixed with path, base64, or stdin inputs.';
     }
     if (urlInputs.length > OCR_REQUEST_LIMITS.urlInputs.max) {
       return `Web OCR supports at most ${OCR_REQUEST_LIMITS.urlInputs.max} URLs per request; received ${urlInputs.length}.`;
     }
-    if (urlInputs.length === 0 && isRecord(value.web)) {
-      return 'OCR request web options require URL inputs.';
-    }
+    if (urlInputs.length === 0 && isRecord(value.web)) return 'OCR request web options require URL inputs.';
     if (urlInputs.length > 0 && isRecord(value.extraction)) {
-      const extraction = value.extraction;
       const urlError = ocrUrlExtractionSemanticError({
-        mode: extraction.mode,
-        preset: extraction.preset,
-        hasSchema: isRecord(extraction.schema) || typeof extraction.schemaPath === 'string',
-        contentFormat: extraction.contentFormat,
+        mode: value.extraction.mode,
+        preset: value.extraction.preset,
+        hasSchema: isRecord(value.extraction.schema) || typeof value.extraction.schemaPath === 'string',
+        contentFormat: value.extraction.contentFormat,
+        pages: value.extraction.pages,
       });
       if (urlError) return urlError;
     }
   }
   if (!isRecord(value.extraction)) return undefined;
-  const extraction = value.extraction;
-  const hasSchema = isRecord(extraction.schema) || typeof extraction.schemaPath === 'string';
-  const preset = typeof extraction.preset === 'string' ? extraction.preset : undefined;
-  const mode = typeof extraction.mode === 'string' ? extraction.mode : undefined;
-  const format = typeof extraction.contentFormat === 'string' ? extraction.contentFormat : undefined;
-  if (isRecord(extraction.schema) && typeof extraction.schemaPath === 'string') {
+  const ext = value.extraction;
+  if (isRecord(ext.schema) && typeof ext.schemaPath === 'string') {
     return 'OCR request extraction.schema and extraction.schemaPath are mutually exclusive.';
   }
   return ocrExtractionSemanticError({
-    mode,
-    preset,
-    hasSchema,
-    contentFormat: format,
+    mode: typeof ext.mode === 'string' ? ext.mode : undefined,
+    preset: typeof ext.preset === 'string' ? ext.preset : undefined,
+    hasSchema: isRecord(ext.schema) || typeof ext.schemaPath === 'string',
+    contentFormat: typeof ext.contentFormat === 'string' ? ext.contentFormat : undefined,
   });
 }
 
@@ -1037,74 +729,48 @@ const ARTIFACT_MEDIA_TYPES: Record<ArtifactExtension, Pick<OcrArtifactReference,
   'steps.json': { mediaType: 'application/json', kind: 'agent-steps' },
 };
 
-/**
- * Describe an artifact by what was written into it, not by what its name ends
- * with. `--output report.json --format markdown` is a legal request that puts
- * Markdown in a `.json` file; reading the extension back told the caller it was
- * JSON.
- */
-function artifactReference(target: ArtifactTarget): OcrArtifactReference {
-  return { path: target.path, ...ARTIFACT_MEDIA_TYPES[target.extension] };
-}
+const artifactReference = (target: ArtifactTarget): OcrArtifactReference => ({
+  path: target.path,
+  ...ARTIFACT_MEDIA_TYPES[target.extension],
+});
 
-export function agentProtocolStep(
-  step: AgentStep,
-  progress: OcrProgressLevel,
-): OcrProtocolStep | undefined {
+export function agentProtocolStep(step: AgentStep, progress: OcrProgressLevel): OcrProtocolStep | undefined {
   if (progress === 'off') return undefined;
-  const source = step.source ?? (
-    step.type === 'function_call'
-      ? 'tool_call'
-      : step.functionResult ? 'tool_result' : 'runtime'
-  );
+  const source = step.source ?? (step.type === 'function_call' ? 'tool_call' : step.functionResult ? 'tool_result' : 'runtime');
   if (source === 'reasoning' && progress !== 'detailed') return undefined;
-  if (step.delta && !step.id) {
-    throw new Error('Streaming agent progress requires a stable step ID');
-  }
-  if (source === 'tool_call') {
+  if (step.delta && !step.id) throw new Error('Streaming agent progress requires a stable step ID');
+
+  if (source === 'tool_call' || source === 'tool_result') {
     const callId = step.functionCall?.id;
     const name = step.functionCall?.name;
     if (!callId || !name) {
-      throw new Error('Tool-call progress requires a call ID and function name');
+      throw new Error(`${source === 'tool_call' ? 'Tool-call' : 'Tool-result'} progress requires a call ID and function name`);
     }
-    return {
-      kind: 'tool_call',
-      status: 'started',
-      ...(step.id ? { stepId: step.id } : {}),
-      callId,
-      name,
-      ...(progress === 'detailed' && step.functionCall?.arguments
-        ? { arguments: step.functionCall.arguments }
-        : {}),
-    };
+    return source === 'tool_call'
+      ? {
+          kind: 'tool_call',
+          status: 'started',
+          ...(step.id ? { stepId: step.id } : {}),
+          callId,
+          name,
+          ...(progress === 'detailed' && step.functionCall?.arguments ? { arguments: step.functionCall.arguments } : {}),
+        }
+      : {
+          kind: 'tool_result',
+          status: step.functionResult?.success === false ? 'failed' : 'completed',
+          ...(step.id ? { stepId: step.id } : {}),
+          callId,
+          name,
+          ...(progress === 'detailed' && step.functionResult !== undefined ? { result: step.functionResult } : {}),
+        };
   }
-  if (source === 'tool_result') {
-    const callId = step.functionCall?.id;
-    const name = step.functionCall?.name;
-    if (!callId || !name) {
-      throw new Error('Tool-result progress requires a call ID and function name');
-    }
-    return {
-      kind: 'tool_result',
-      status: step.functionResult?.success === false ? 'failed' : 'completed',
-      ...(step.id ? { stepId: step.id } : {}),
-      callId,
-      name,
-      ...(progress === 'detailed' && step.functionResult !== undefined
-        ? { result: step.functionResult }
-        : {}),
-    };
-  }
-  const kind = source === 'thought_summary'
-    || source === 'reasoning'
-    || source === 'model_output'
+
+  const kind: OcrProtocolStepKind = source === 'thought_summary' || source === 'reasoning' || source === 'model_output'
     ? source
     : step.type === 'error' ? 'error' : 'runtime';
   return {
     kind,
-    status: step.type === 'error'
-      ? 'failed'
-      : step.delta ? 'in_progress' : 'completed',
+    status: step.type === 'error' ? 'failed' : step.delta ? 'in_progress' : 'completed',
     ...(step.id ? { stepId: step.id } : {}),
     text: step.content,
     ...(step.delta ? { delta: true } : {}),
@@ -1126,12 +792,12 @@ function inlineContent(
 ): OcrProtocolDocument['content'] | undefined {
   if (!result.artifacts) return undefined;
   const content = {
-    ...((contentFormat === 'markdown' || contentFormat === 'all')
-      && result.artifacts.markdown !== undefined ? { markdown: result.artifacts.markdown } : {}),
-    ...((contentFormat === 'json' || contentFormat === 'all')
-      && result.artifacts.json !== undefined ? { json: result.artifacts.json } : {}),
-    ...((contentFormat === 'csv' || contentFormat === 'all')
-      && result.artifacts.csv !== undefined ? { csv: result.artifacts.csv } : {}),
+    ...((contentFormat === 'markdown' || contentFormat === 'all') && result.artifacts.markdown !== undefined
+      ? { markdown: result.artifacts.markdown } : {}),
+    ...((contentFormat === 'json' || contentFormat === 'all') && result.artifacts.json !== undefined
+      ? { json: result.artifacts.json } : {}),
+    ...((contentFormat === 'csv' || contentFormat === 'all') && result.artifacts.csv !== undefined
+      ? { csv: result.artifacts.csv } : {}),
     ...(contentFormat === 'all' && result.artifacts.agentSteps !== undefined
       ? {
           agentSteps: result.artifacts.agentSteps
@@ -1150,9 +816,7 @@ export function toProtocolDocument(
   progress: OcrProgressLevel = 'standard',
 ): OcrProtocolDocument {
   if (!result.provider || !result.gateway) throw new Error('Protocol documents require provider and gateway metadata');
-  const content = deliveryMode === 'inline'
-    ? inlineContent(result, contentFormat, progress)
-    : undefined;
+  const content = deliveryMode === 'inline' ? inlineContent(result, contentFormat, progress) : undefined;
   return {
     documentId: ocrDocumentId(result),
     source: result.input.displayPath,
@@ -1170,9 +834,8 @@ export function toProtocolDocument(
     ...(result.nextAction ? { nextAction: result.nextAction } : {}),
     artifacts: (result.outputArtifacts ?? []).map(artifactReference),
     plannedArtifacts: (result.plannedOutputArtifacts ?? []).map(artifactReference),
-    ...(content
-      ? { content }
-      : {}),
+    ...(result.selectedPages?.length ? { selectedPages: [...result.selectedPages] } : {}),
+    ...(content ? { content } : {}),
     ...(result.warnings?.length ? { warnings: [...result.warnings] } : {}),
     ...(result.errorDetails ? { error: result.errorDetails } : {}),
   };
@@ -1180,18 +843,15 @@ export function toProtocolDocument(
 
 function runStatus(summary: BatchSummary): OcrRunResult['status'] {
   if (summary.costLimitReached) return 'cost_limited';
-  if (summary.results.some((result) => result.skipReason === 'cancelled')) return 'cancelled';
-  if (summary.results.every((result) => result.skipReason === 'validated')) return 'validated';
+  if (summary.results.some((r) => r.skipReason === 'cancelled')) return 'cancelled';
+  if (summary.results.every((r) => r.skipReason === 'validated')) return 'validated';
   if (summary.failed > 0) {
-    const hasUsableResult = summary.succeeded > 0
+    const hasUsable = summary.succeeded > 0
       || summary.partial > 0
-      || summary.results.some((result) => (
-        result.skipReason === 'resumed' || result.skipReason === 'validated'
-      ));
-    return hasUsableResult ? 'partial' : 'failed';
+      || summary.results.some((r) => r.skipReason === 'resumed' || r.skipReason === 'validated');
+    return hasUsable ? 'partial' : 'failed';
   }
-  if (summary.partial > 0) return 'partial';
-  return 'succeeded';
+  return summary.partial > 0 ? 'partial' : 'succeeded';
 }
 
 export function toOcrRunResult(
@@ -1226,9 +886,7 @@ export function toOcrRunResult(
     ...(summary.costLimitUsd !== undefined ? { costLimitUsd: summary.costLimitUsd } : {}),
     costLimitReached: summary.costLimitReached,
     warnings: [...warnings],
-    documents: summary.results.map((document) => (
-      toProtocolDocument(document, deliveryMode, contentFormat, progress)
-    )),
+    documents: summary.results.map((doc) => toProtocolDocument(doc, deliveryMode, contentFormat, progress)),
   };
   assertOcrMachineResult(result);
   return result;
@@ -1258,21 +916,13 @@ export function createOcrCapabilities(cliVersion: string): OcrCapabilities {
     supportedProtocolVersions: [OCR_PROTOCOL_VERSION],
     cliVersion,
     operations: ['extract'],
-    inputKinds: ['path', 'stdin', 'url'],
+    inputKinds: ['path', 'stdin', 'base64', 'url'],
     modes: ['simple', 'template', 'agentic'],
     contentFormats: ['markdown', 'json', 'csv', 'all'],
     responseFormats: ['json', 'jsonl'],
     deliveryModes: ['inline', 'reference'],
     progressLevels: ['off', 'standard', 'detailed'],
-    progressStepKinds: [
-      'runtime',
-      'thought_summary',
-      'reasoning',
-      'model_output',
-      'tool_call',
-      'tool_result',
-      'error',
-    ],
+    progressStepKinds: ['runtime', 'thought_summary', 'reasoning', 'model_output', 'tool_call', 'tool_result', 'error'],
     features: [
       'custom-json-schema',
       'credential-free-dry-run',
@@ -1286,28 +936,25 @@ export function createOcrCapabilities(cliVersion: string): OcrCapabilities {
       'cost-limit',
       'typed-errors',
       'stdin-input',
+      'base64-input',
       'url-input',
+      'pdf-page-selection',
+      'structured-url-extraction',
+      'inspect',
+      'batch-status',
       'hermetic-config',
       'mcp-stdio',
       'result-warnings',
       'document-warnings',
     ],
     errorCodes: [...OCR_ERROR_CODES],
-    exitCodes: {
-      success: 0,
-      incomplete: 1,
-      invalid: 2,
-      interrupted: 130,
-      terminated: 143,
-    },
+    exitCodes: { success: 0, incomplete: 1, invalid: 2, interrupted: 130, terminated: 143 },
     providers: Object.values(PROVIDER_PROFILES).map((profile) => ({
       id: profile.id,
       label: profile.label,
       defaultModel: profile.defaultModel ?? null,
       models: [...profile.models],
-      ...(profile.inputImageMimeTypes
-        ? { inputImageMimeTypes: [...profile.inputImageMimeTypes] }
-        : {}),
+      ...(profile.inputImageMimeTypes ? { inputImageMimeTypes: [...profile.inputImageMimeTypes] } : {}),
       capabilities: profile.capabilities,
       ...(profile.capabilities.reasoning === false || profile.capabilities.reasoning === 'unknown'
         ? {}
@@ -1317,23 +964,17 @@ export function createOcrCapabilities(cliVersion: string): OcrCapabilities {
                 levels: [...cliThinkingLevels(profile.id, model)],
                 defaultLevel: defaultCliThinkingLevel(profile.id, model),
               }])),
-              // The list an unrecognised upstream model ID gets. Read from a
-              // model name no profile declares, so it reports the genuine
-              // fallback rather than a copy that could drift from the resolver.
               fallbackLevels: [...cliThinkingLevels(profile.id, '')],
             },
           }),
     })),
-    presets: listExtractionPresets().map((preset) => ({
-      id: preset.id,
-      label: preset.label,
-      description: preset.description,
-      outputShape: preset.outputShape,
-    })),
+    presets: listExtractionPresets().map(({ id, label, description, outputShape }) => ({ id, label, description, outputShape })),
     limits: {
       imageBytes: FILE_CONSTRAINTS.MAX_IMAGE_SIZE,
       pdfBytes: FILE_CONSTRAINTS.MAX_PDF_SIZE,
       pdfPages: FILE_CONSTRAINTS.MAX_PDF_PAGES,
+      selectedPdfPages: FILE_CONSTRAINTS.MAX_SELECTED_PDF_PAGES,
+      inlineBase64Bytes: FILE_CONSTRAINTS.MAX_BASE64_INPUT_BYTES,
       customSchemaBytes: 1024 * 1024,
       customSchemaDepth: 32,
       request: Object.fromEntries(
@@ -1341,11 +982,7 @@ export function createOcrCapabilities(cliVersion: string): OcrCapabilities {
       ) as Record<OcrRequestLimitKey, NumericRange>,
     },
     schemas: OCR_PROTOCOL_SCHEMA_IDS,
-    schemaAccess: {
-      command: 'open-ocr-cli schema <name>',
-      packageDirectory: 'schemas',
-      networkFetch: false,
-    },
+    schemaAccess: { command: 'open-ocr-cli schema <name>', packageDirectory: 'schemas', networkFetch: false },
   };
   assertOcrCapabilities(capabilities);
   return capabilities;

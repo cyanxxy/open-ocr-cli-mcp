@@ -151,6 +151,7 @@ describe('runModelInteraction', () => {
       apiKey: 'test-key',
       model: 'gemini-3.8-flash',
       input: 'Extract text',
+      runtime: createProviderExecutionContext(),
     })).resolves.toEqual(expect.objectContaining({
       output_text: 'SDK convenience output',
     }));
@@ -262,6 +263,7 @@ describe('runModelInteraction', () => {
       apiKey: 'test-key',
       model: 'gemini-3.8-flash',
       input: 'Extract text',
+      runtime: createProviderExecutionContext(),
     })).rejects.toThrow(/per-request output limit(?!.*Increase the output-token limit)/u);
     expect(mockInteractionCreate.mock.calls[0]?.[0]).toMatchObject({ stream: false, automatic_continuation: false });
     expect(mockInteractionCreate.mock.calls[0]?.[1]).toEqual({ retries: { strategy: 'none' } });
@@ -287,6 +289,7 @@ describe('runModelInteraction', () => {
       apiKey: 'test-key',
       model: 'gemini-3.8-flash',
       input: 'Extract text',
+      runtime: createProviderExecutionContext(),
       onProgress: () => undefined,
     })).resolves.toMatchObject({ output_text: 'Terminal convenience text' });
   });
@@ -313,6 +316,27 @@ describe('runModelInteraction', () => {
       onProgress: () => undefined,
     })).rejects.toMatchObject({ message: 'stream failed', code: 'INTERNAL' });
     expect(runtime.getUsage()).toMatchObject({ requests: 1, totalTokens: 10 });
+  });
+
+  it('records unreported usage when a paid stream aborts after generation started without usage metadata', async () => {
+    async function* events(): AsyncGenerator<Record<string, unknown>> {
+      await Promise.resolve();
+      yield { event_type: 'interaction.created', interaction: { id: 'mid-stream', status: 'in_progress' } };
+      yield { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'partial' } };
+      throw new Error('socket hang up');
+    }
+    mockInteractionCreate.mockResolvedValueOnce(events());
+    const runtime = createProviderExecutionContext({ maxCostUsd: 1 });
+
+    await expect(runModelInteraction({
+      apiKey: 'test-key',
+      model: 'gemini-3.8-flash',
+      input: 'Extract text',
+      runtime,
+      onProgress: () => undefined,
+    })).rejects.toThrow('socket hang up');
+    expect(runtime.getUsage().unreportedUsageRequests).toBe(1);
+    expect(runtime.wasUsageUnknownUnderCostLimit()).toBe(true);
   });
 
   it('sums per-step usage when a stream omits cumulative usage', async () => {
@@ -377,6 +401,7 @@ describe('runModelInteraction', () => {
       apiKey: 'test-key',
       model: 'gemini-3.8-flash',
       input: 'Extract text',
+      runtime: createProviderExecutionContext(),
       onProgress: (delta) => stepIds.push(delta.stepId),
     });
 
@@ -398,6 +423,7 @@ describe('runModelInteraction', () => {
       apiKey: 'test-key',
       model: 'gemini-3.8-flash',
       input: 'Extract text',
+      runtime: createProviderExecutionContext(),
       onProgress: () => undefined,
     })).rejects.toThrow(/without a terminal interaction\.completed/u);
   });

@@ -519,12 +519,12 @@ describe('machine request execution', () => {
     expect(warnings).toEqual([]);
   });
 
-  it('bounds the request envelope at 1 MB through both guards', async () => {
+  it('bounds the request envelope at 8 MB through both guards', async () => {
     const oversized = JSON.stringify({
       protocolVersion: 2,
       operation: 'extract',
       inputs: [{ type: 'path', path: 'invoice.jpg' }],
-      extraction: { instructions: ['x'.repeat(1024 * 1024)] },
+      extraction: { instructions: ['x'.repeat(8 * 1024 * 1024)] },
     });
     const requestPath = path.join(directory, 'huge.json');
     await writeFile(requestPath, oversized);
@@ -533,13 +533,14 @@ describe('machine request execution', () => {
     // handle's stat, once on the bytes actually read — because the file can be
     // swapped between the two. Both must report the same refusal.
     await expect(readOcrJobRequest('huge.json', directory)).rejects.toMatchObject({
-      message: 'OCR request JSON exceeds the 1 MB limit',
+      message: 'OCR request JSON exceeds the 8 MB limit',
+      hint: expect.stringContaining('path or stdin') as unknown,
     });
 
     const stdin = new PassThrough();
     stdin.end(oversized);
     await expect(readStandardInput(undefined, stdin)).rejects.toMatchObject({
-      message: 'OCR request JSON exceeds the 1 MB limit',
+      message: 'OCR request JSON exceeds the 8 MB limit',
     });
   });
 
@@ -577,5 +578,33 @@ describe('machine request execution', () => {
       expect(payload?.message).toContain('Unsupported OCR protocol version');
       expect(payload?.hint).toContain('protocolVersion 2');
     }
+  });
+
+  it('isolates one malformed base64 input so sibling inputs still receive results', async () => {
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString('base64');
+    const execution = await executeOcrJobRequest({
+      protocolVersion: 2,
+      operation: 'extract',
+      noConfig: true,
+      dryRun: true,
+      delivery: { mode: 'inline' },
+      inputs: [
+        { type: 'base64', data: '!!!not-base64!!!', mimeType: 'image/png', name: 'bad.png' },
+        { type: 'base64', data: validPng, mimeType: 'image/png', name: 'good.png' },
+      ],
+    }, { cwd: directory, runId: 'mixed-base64', abortController: new AbortController() });
+
+    expect(execution.result.status).toBe('partial');
+    expect(execution.result.documents).toHaveLength(2);
+    expect(execution.result.documents[0]).toMatchObject({
+      source: 'bad.png',
+      status: 'failed',
+      error: { code: 'INPUT_INVALID' },
+    });
+    expect(execution.result.documents[1]).toMatchObject({
+      source: 'good.png',
+      status: 'skipped',
+      skipReason: 'validated',
+    });
   });
 });

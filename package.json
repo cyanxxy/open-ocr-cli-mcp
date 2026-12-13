@@ -1,7 +1,7 @@
 {
   "name": "open-ocr-workspace",
   "private": true,
-  "version": "5.0.0",
+  "version": "6.0.0",
   "description": "Agent-first OCR CLI and MCP server for images, PDFs, URLs, structured data, and resumable batches.",
   "license": "MIT",
   "type": "module",
@@ -47,7 +47,7 @@
   "overrides": {
     "esbuild": "^0.28.1",
     "fast-uri": "3.1.9",
-    "minimatch": "11.0.3"
+    "minimatch": "11.0.13"
   },
   "scripts": {
     "lint": "eslint .",

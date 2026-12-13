@@ -2,10 +2,9 @@ import { promises as fs } from 'node:fs';
 
 import type { ProviderUsageSnapshot } from '@open-ocr/engine/providers';
 import { batchMetadataError } from './errors';
-import type { CliManifest, ManifestEntry } from './types';
 import { asRecord, isIsoTimestamp } from './jsonValidation';
+import type { CliManifest, ManifestEntry } from './types';
 
-/** A directory or device at an artifact path cannot satisfy a completed run. */
 export async function artifactFileExists(filePath: string): Promise<boolean> {
   try {
     return (await fs.stat(filePath)).isFile();
@@ -16,15 +15,12 @@ export async function artifactFileExists(filePath: string): Promise<boolean> {
   }
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
-}
+const isNonEmptyStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((e) => typeof e === 'string' && e.length > 0);
 
-/**
- * `asRecord` is shared with the configuration reader, which needs its failures
- * typed as configuration errors. Re-throw here so a malformed manifest is
- * classified like every other corrupt-metadata failure in this file.
- */
+const isNonNegInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
 function manifestRecord(value: unknown, label: string): Record<string, unknown> {
   try {
     return asRecord(value, label);
@@ -33,56 +29,36 @@ function manifestRecord(value: unknown, label: string): Record<string, unknown> 
   }
 }
 
-const USAGE_INTEGER_KEYS = [
-  'requests',
-  'inputTokens',
-  'outputTokens',
-  'thoughtTokens',
-  'toolTokens',
-  'cachedTokens',
-  'totalTokens',
+const USAGE_INT_KEYS = [
+  'requests', 'inputTokens', 'outputTokens', 'thoughtTokens', 'toolTokens', 'cachedTokens', 'totalTokens',
 ] as const;
 
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-/** Validate a stored usage snapshot; undefined when absent, throws when malformed. */
 export function parseUsageSnapshot(value: unknown, label: string): ProviderUsageSnapshot | undefined {
   if (value === undefined) return undefined;
-  const record = manifestRecord(value, label);
+  const r = manifestRecord(value, label);
   if (
-    USAGE_INTEGER_KEYS.some((key) => !isNonNegativeInteger(record[key]))
-    || typeof record.estimatedCostUsd !== 'number'
-    || !Number.isFinite(record.estimatedCostUsd)
-    || record.estimatedCostUsd < 0
-    || (record.unreportedUsageRequests !== undefined && !isNonNegativeInteger(record.unreportedUsageRequests))
-    || (record.unmeteredPaidRequests !== undefined && !isNonNegativeInteger(record.unmeteredPaidRequests))
+    USAGE_INT_KEYS.some((k) => !isNonNegInt(r[k]))
+    || typeof r.estimatedCostUsd !== 'number' || !Number.isFinite(r.estimatedCostUsd) || r.estimatedCostUsd < 0
+    || (r.unreportedUsageRequests !== undefined && !isNonNegInt(r.unreportedUsageRequests))
+    || (r.unmeteredPaidRequests !== undefined && !isNonNegInt(r.unmeteredPaidRequests))
   ) {
     throw batchMetadataError(`${label} is invalid`);
   }
-  const unreported = record.unreportedUsageRequests;
-  // Absent in manifests written by earlier releases, which read as 0.
-  const unmeteredPaid = record.unmeteredPaidRequests;
   return {
-    requests: record.requests as number,
-    inputTokens: record.inputTokens as number,
-    outputTokens: record.outputTokens as number,
-    thoughtTokens: record.thoughtTokens as number,
-    toolTokens: record.toolTokens as number,
-    cachedTokens: record.cachedTokens as number,
-    totalTokens: record.totalTokens as number,
-    estimatedCostUsd: record.estimatedCostUsd,
-    ...(unreported ? { unreportedUsageRequests: unreported } : {}),
-    ...(unmeteredPaid ? { unmeteredPaidRequests: unmeteredPaid } : {}),
+    requests: r.requests as number,
+    inputTokens: r.inputTokens as number,
+    outputTokens: r.outputTokens as number,
+    thoughtTokens: r.thoughtTokens as number,
+    toolTokens: r.toolTokens as number,
+    cachedTokens: r.cachedTokens as number,
+    totalTokens: r.totalTokens as number,
+    estimatedCostUsd: r.estimatedCostUsd,
+    ...(r.unreportedUsageRequests ? { unreportedUsageRequests: r.unreportedUsageRequests } : {}),
+    ...(r.unmeteredPaidRequests ? { unmeteredPaidRequests: r.unmeteredPaidRequests } : {}),
   };
 }
 
-/** Field-wise sum of two usage snapshots. */
-export function addUsageSnapshots(
-  left: ProviderUsageSnapshot | undefined,
-  right: ProviderUsageSnapshot,
-): ProviderUsageSnapshot {
+export function addUsageSnapshots(left: ProviderUsageSnapshot | undefined, right: ProviderUsageSnapshot): ProviderUsageSnapshot {
   if (!left) return { ...right };
   const unreported = (left.unreportedUsageRequests ?? 0) + (right.unreportedUsageRequests ?? 0);
   const unmeteredPaid = (left.unmeteredPaidRequests ?? 0) + (right.unmeteredPaidRequests ?? 0);
@@ -100,7 +76,8 @@ export function addUsageSnapshots(
   };
 }
 
-/** Parse the on-disk resume manifest without trusting user-editable JSON. */
+const VALID_STATUSES = new Set(['succeeded', 'partial', 'failed', 'pending']);
+
 export function parseCliManifest(value: unknown, manifestPath: string): CliManifest {
   const record = manifestRecord(value, manifestPath);
   if (record.version !== 1) throw batchMetadataError(`Unsupported manifest version in ${manifestPath}`);
@@ -108,40 +85,22 @@ export function parseCliManifest(value: unknown, manifestPath: string): CliManif
   const entries: Record<string, ManifestEntry> = {};
 
   for (const [source, rawEntry] of Object.entries(rawEntries)) {
-    if (source.length === 0) throw batchMetadataError(`${manifestPath} has an empty source key`);
+    if (!source) throw batchMetadataError(`${manifestPath} has an empty source key`);
     const entry = manifestRecord(rawEntry, `${manifestPath}: entry ${source}`);
-    if (
-      entry.status !== 'succeeded'
-      && entry.status !== 'partial'
-      && entry.status !== 'failed'
-      && entry.status !== 'pending'
-    ) {
+    if (typeof entry.status !== 'string' || !VALID_STATUSES.has(entry.status)) {
       throw batchMetadataError(`${manifestPath}: entry ${source} has an invalid status`);
     }
-    if (!isStringArray(entry.outputFiles) || entry.outputFiles.some((file) => file.length === 0)) {
+    if (!isNonEmptyStringArray(entry.outputFiles)) {
       throw batchMetadataError(`${manifestPath}: entry ${source} has invalid outputFiles`);
     }
-    if (
-      entry.ownedFiles !== undefined
-      && (!isStringArray(entry.ownedFiles) || entry.ownedFiles.some((file) => file.length === 0))
-    ) {
+    if (entry.ownedFiles !== undefined && !isNonEmptyStringArray(entry.ownedFiles)) {
       throw batchMetadataError(`${manifestPath}: entry ${source} has invalid ownedFiles`);
     }
-    if (
-      (entry.status === 'succeeded' || entry.status === 'partial')
-      && entry.outputFiles.length === 0
-    ) {
+    if ((entry.status === 'succeeded' || entry.status === 'partial') && entry.outputFiles.length === 0) {
       throw batchMetadataError(`${manifestPath}: entry ${source} has no resumable output files`);
     }
-    if (
-      typeof entry.fingerprint !== 'string'
-      || entry.fingerprint.length === 0
-      || !isIsoTimestamp(entry.completedAt)
-    ) {
+    if (typeof entry.fingerprint !== 'string' || !entry.fingerprint || !isIsoTimestamp(entry.completedAt)) {
       throw batchMetadataError(`${manifestPath}: entry ${source} is incomplete`);
-    }
-    if (entry.fingerprintVersion !== undefined && entry.fingerprintVersion !== 2) {
-      throw batchMetadataError(`${manifestPath}: entry ${source} has an unsupported fingerprintVersion`);
     }
     if (entry.error !== undefined && typeof entry.error !== 'string') {
       throw batchMetadataError(`${manifestPath}: entry ${source} has an invalid error`);
@@ -151,8 +110,7 @@ export function parseCliManifest(value: unknown, manifestPath: string): CliManif
     }
     entries[source] = {
       fingerprint: entry.fingerprint,
-      ...(entry.fingerprintVersion === 2 ? { fingerprintVersion: 2 as const } : {}),
-      status: entry.status,
+      status: entry.status as ManifestEntry['status'],
       ...(entry.queued === true ? { queued: true as const } : {}),
       outputFiles: [...entry.outputFiles],
       ...(entry.ownedFiles !== undefined ? { ownedFiles: [...entry.ownedFiles] } : {}),

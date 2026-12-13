@@ -11,9 +11,16 @@ vi.mock('./agentGemini', () => ({
   createFollowUpPrompt: vi.fn(() => 'follow-up prompt'),
 }));
 
-import { agentLoop } from './agentLoop';
+import { agentLoop, pageAwareRegionCropper } from './agentLoop';
 import type { AgentClientConfig, AgentMemory, AgentStep } from './agentTypes';
-import { GeminiCostLimitError } from './gemini/requestPolicy';
+import { createProviderExecutionContext, ProviderCostLimitError } from './providers/runtime';
+
+const clientConfig = (overrides: Partial<AgentClientConfig> = {}): AgentClientConfig => ({
+  apiKey: 'test-key',
+  model: 'gemini-3.5-flash-lite',
+  runtime: createProviderExecutionContext(),
+  ...overrides,
+});
 
 async function drainLoop(generator: AsyncGenerator<AgentStep, AgentMemory>) {
   const steps: AgentStep[] = [];
@@ -57,7 +64,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -73,7 +80,7 @@ describe('agentLoop', () => {
     const { memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 1, ...BASE_CONFIG, pageCount: 12 },
     ));
     expect(memory.documentAnalysis.pageCount).toBe(12);
@@ -90,7 +97,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -110,7 +117,7 @@ describe('agentLoop', () => {
     });
     const { memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(), FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
     expect(mockExecuteAgentTurn).toHaveBeenCalledTimes(3);
@@ -128,7 +135,7 @@ describe('agentLoop', () => {
     });
     const { memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(), FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
     expect(mockExecuteAgentTurn).toHaveBeenCalledTimes(2);
@@ -141,7 +148,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -158,7 +165,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -173,18 +180,18 @@ describe('agentLoop', () => {
     await expect(drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG, throwOnFailure: true },
     ))).rejects.toThrow('API key invalid');
   });
 
   it('preserves partial agent output when the next request is blocked by the cost limit', async () => {
-    mockExecuteAgentTurn.mockRejectedValue(new GeminiCostLimitError(0.01));
+    mockExecuteAgentTurn.mockRejectedValue(new ProviderCostLimitError(0.01));
 
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -200,7 +207,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      clientConfig(),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -218,7 +225,7 @@ describe('agentLoop', () => {
     const { steps, memory } = await drainLoop(agentLoop(
       FIXTURE_FILE(),
       FIXTURE_DATA,
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite', abortSignal: controller.signal },
+      clientConfig({ abortSignal: controller.signal }),
       { maxIterations: 3, ...BASE_CONFIG },
     ));
 
@@ -240,7 +247,7 @@ describe('agentLoop', () => {
       });
       const pending = drainLoop(agentLoop(
         FIXTURE_FILE(), FIXTURE_DATA,
-        { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+        clientConfig(),
         { maxIterations: 3, ...BASE_CONFIG, maxDurationMs: 25, throwOnFailure: true },
       ));
       await vi.advanceTimersByTimeAsync(25);
@@ -253,5 +260,45 @@ describe('agentLoop', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('aborts an in-flight turn immediately when the caller stops the generator early', async () => {
+    let observedSignal: AbortSignal | undefined;
+    mockExecuteAgentTurn.mockImplementation((...args: unknown[]) => {
+      observedSignal = (args[8] as AgentClientConfig).abortSignal;
+      const onStep = args[10] as (step: AgentStep) => void;
+      onStep({ type: 'thinking', content: 'working', timestamp: 1 });
+      return new Promise((_resolve, reject) => {
+        observedSignal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+      });
+    });
+    const generator = agentLoop(FIXTURE_FILE(), FIXTURE_DATA, clientConfig(), { maxIterations: 3, ...BASE_CONFIG });
+    let step = await generator.next();
+    while (!step.done && step.value.content !== 'working') step = await generator.next();
+    expect(observedSignal?.aborted).toBe(false);
+    await generator.return(undefined as unknown as AgentMemory);
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it('strictly maps --pages region crops by original pageNumber and rejects unselected pages', async () => {
+    const inner = vi.fn(() => Promise.resolve({ dataUrl: 'data:image/png;base64,CC==', mimeType: 'image/png', width: 10, height: 10 }));
+    const cropper = pageAwareRegionCropper(inner, [
+      { pageNumber: 3, dataUrl: 'data:image/png;base64,P3==', mimeType: 'image/png' },
+      { pageNumber: 5, dataUrl: 'data:image/png;base64,P5==', mimeType: 'image/png' },
+    ]);
+    expect(cropper).toBeDefined();
+    const region = (page: number) => ({ page, x: 0.1, y: 0.1, width: 0.2, height: 0.2, units: 'normalized' as const });
+
+    await cropper!('data:application/pdf;base64,FULL', 'application/pdf', region(3));
+    expect(inner).toHaveBeenLastCalledWith('data:image/png;base64,P3==', 'image/png', region(1), undefined);
+
+    await cropper!('data:application/pdf;base64,FULL', 'application/pdf', region(5));
+    expect(inner).toHaveBeenLastCalledWith('data:image/png;base64,P5==', 'image/png', region(1), undefined);
+
+    await expect(cropper!('data:application/pdf;base64,FULL', 'application/pdf', region(1)))
+      .rejects.toThrow(/page 1 is not in the selected pages \(3, 5\)/u);
+    await expect(cropper!('data:application/pdf;base64,FULL', 'application/pdf', region(4)))
+      .rejects.toThrow(/page 4 is not in the selected pages \(3, 5\)/u);
+    expect(inner).toHaveBeenCalledTimes(2);
   });
 });

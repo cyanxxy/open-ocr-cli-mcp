@@ -7,7 +7,8 @@ import type {
   GeminiModel,
   JsonValue,
   PresetRunResult,
-} from '../gemini';
+} from '../gemini/types';
+import { withReadableProviderErrors } from '../gemini/errorPayload';
 import {
   EXTRACTED_CONTENT_RESPONSE_SCHEMA,
   coerceExtractionResult,
@@ -16,7 +17,7 @@ import {
   joinPromptParts,
 } from '../gemini/extraction';
 import { parseJsonPayload } from '../gemini/structured';
-import { withReadableProviderErrors } from '../gemini/errorPayload';
+import { UNTRUSTED_DOCUMENT_GUARD, type MediaInput } from '../shared';
 import {
   DEFAULT_TEMPLATE_MAX_TOKENS,
   buildPresetPrompt,
@@ -24,17 +25,12 @@ import {
   presetRunResultFromText,
   runExtractionPreset,
 } from '../templates';
-import type { ProviderRuntimeConfig } from './types';
-import {
-  createChatCompletion,
-  documentContentParts,
-  type OpenAIMessage,
-} from './openaiCompatible';
+import { createChatCompletion, documentContentParts, type OpenAIMessage } from './openaiCompatible';
 import { geminiRequestApiKey, providerDefaultBaseUrl, providerRequestHeaders } from './registry';
+import type { ProviderRuntimeConfig } from './types';
 
 function geminiConfig(config: ProviderRuntimeConfig): GeminiClientConfig {
-  const usesCustomTransport = config.gateway === 'cloudflare'
-    || config.baseUrl !== providerDefaultBaseUrl('gemini');
+  const usesCustomTransport = config.gateway === 'cloudflare' || config.baseUrl !== providerDefaultBaseUrl('gemini');
   return {
     apiKey: geminiRequestApiKey(config),
     model: config.model as GeminiModel,
@@ -55,6 +51,7 @@ function extractionPrompt(
     : ['Extract all text content from this document.'];
   if (options?.detectImages) parts.push('Detect and describe any images, charts, or diagrams.');
   if (options?.detectMathEquations) parts.push('Detect and format mathematical equations using LaTeX notation.');
+  parts.push(UNTRUSTED_DOCUMENT_GUARD);
   parts.push(wantsJson
     ? 'Return only JSON matching the response schema.'
     : 'Preserve layout, headings, tables, lists, code, equations, and reading order in Markdown.');
@@ -68,13 +65,16 @@ async function providerMessages(
   filename: string,
   prompt: string,
   signal?: AbortSignal,
+  pages?: readonly MediaInput[],
 ): Promise<OpenAIMessage[]> {
-  const media = await documentContentParts(config, dataUrl, mimeType, filename, signal);
-  return [{
-    role: 'user',
-    content: [{ type: 'text', text: prompt }, ...media],
-  }];
+  const media = await documentContentParts(config, dataUrl, mimeType, filename, signal, pages);
+  return [{ role: 'user', content: [{ type: 'text', text: prompt }, ...media] }];
 }
+
+const openRouterPdfPlugin = (config: ProviderRuntimeConfig, mimeType: string, pages?: readonly MediaInput[]) =>
+  config.provider === 'openrouter' && mimeType === 'application/pdf' && !pages?.length
+    ? { extraBody: { plugins: [{ id: 'file-parser' }] } }
+    : {};
 
 export async function extractTextWithProvider(
   dataUrl: string,
@@ -92,20 +92,13 @@ export async function extractTextWithProvider(
   const wantsJson = options?.structuredOutput === true || options?.outputFormat === 'json';
   const result = await createChatCompletion(config, {
     messages: await providerMessages(
-      config,
-      dataUrl,
-      mimeType,
-      filename,
-      extractionPrompt(instructions, options, wantsJson),
-      options?.abortSignal,
+      config, dataUrl, mimeType, filename, extractionPrompt(instructions, options, wantsJson), options?.abortSignal, options?.pages,
     ),
     maxTokens: options?.maxTokens ?? 32768,
     responseSchema: wantsJson ? EXTRACTED_CONTENT_RESPONSE_SCHEMA : undefined,
     schemaName: 'ocr_document',
     signal: options?.abortSignal,
-    ...(config.provider === 'openrouter' && mimeType === 'application/pdf'
-      ? { extraBody: { plugins: [{ id: 'file-parser' }] } }
-      : {}),
+    ...openRouterPdfPlugin(config, mimeType, options?.pages),
   });
   return coerceExtractionResult(result.text, wantsJson);
 }
@@ -117,40 +110,31 @@ export async function extractStructuredWithProvider(
   config: ProviderRuntimeConfig,
   responseJsonSchema: Record<string, unknown>,
   instructions?: ExtractionInstruction[],
-  options?: Pick<ExtractionOptions, 'abortSignal' | 'maxTokens' | 'detectImages' | 'detectMathEquations'>,
+  options?: Pick<ExtractionOptions, 'abortSignal' | 'maxTokens' | 'detectImages' | 'detectMathEquations' | 'pages'>,
 ): Promise<JsonValue> {
   if (config.provider === 'gemini') {
     return withReadableProviderErrors(() => extractStructuredDataFromFile(
-      dataUrl,
-      mimeType,
-      geminiConfig(config),
-      responseJsonSchema,
-      instructions,
-      options,
+      dataUrl, mimeType, geminiConfig(config), responseJsonSchema, instructions, options,
     ));
   }
   const prompt = joinPromptParts([
     'Extract the document into the exact JSON structure described by the response schema.',
     'Use only information visible in the document. Do not invent missing values. Return JSON only.',
+    UNTRUSTED_DOCUMENT_GUARD,
     ...(instructions?.map((instruction) => instruction.prompt) ?? []),
     ...(options?.detectImages ? ['Include relevant information visible in charts, diagrams, or images.'] : []),
     ...(options?.detectMathEquations ? ['Represent mathematical expressions accurately.'] : []),
   ]);
   const result = await createChatCompletion(config, {
-    messages: await providerMessages(config, dataUrl, mimeType, filename, prompt, options?.abortSignal),
+    messages: await providerMessages(config, dataUrl, mimeType, filename, prompt, options?.abortSignal, options?.pages),
     maxTokens: options?.maxTokens ?? 32768,
     responseSchema: responseJsonSchema,
     schemaName: 'custom_ocr_result',
     signal: options?.abortSignal,
-    ...(config.provider === 'openrouter' && mimeType === 'application/pdf'
-      ? { extraBody: { plugins: [{ id: 'file-parser' }] } }
-      : {}),
+    ...openRouterPdfPlugin(config, mimeType, options?.pages),
   });
-  // Same tolerance as template and simple JSON mode: a ```json fence or a
-  // sentence of prose around the object is unwrapped, not rejected.
   return parseJsonPayload<JsonValue>(result.text, 'Schema extraction');
 }
-
 
 export async function extractPresetWithProvider(
   dataUrl: string,
@@ -159,23 +143,26 @@ export async function extractPresetWithProvider(
   config: ProviderRuntimeConfig,
   preset: ExtractionPreset,
   signal?: AbortSignal,
-  options?: { maxTokens?: number },
+  options?: { maxTokens?: number; instructions?: ExtractionInstruction[]; pages?: readonly MediaInput[] },
 ): Promise<PresetRunResult> {
   const maxTokens = options?.maxTokens ?? DEFAULT_TEMPLATE_MAX_TOKENS;
   if (config.provider === 'gemini') {
-    return withReadableProviderErrors(
-      () => runExtractionPreset(dataUrl, mimeType, geminiConfig(config), preset, { abortSignal: signal, maxTokens }),
-    );
+    return withReadableProviderErrors(() => runExtractionPreset(
+      dataUrl,
+      mimeType,
+      geminiConfig(config),
+      preset,
+      { abortSignal: signal, maxTokens, instructions: options?.instructions, pages: options?.pages },
+    ));
   }
+  const prompt = buildPresetPrompt(preset, options?.instructions);
   const result = await createChatCompletion(config, {
-    messages: await providerMessages(config, dataUrl, mimeType, filename, buildPresetPrompt(preset), signal),
+    messages: await providerMessages(config, dataUrl, mimeType, filename, prompt, signal, options?.pages),
     maxTokens,
     responseSchema: buildPresetResponseSchema(preset),
-    schemaName: `${preset.id.replace(/[^a-zA-Z0-9_-]/g, '_')}_ocr`,
+    schemaName: `${preset.id.replace(/[^a-zA-Z0-9_-]/gu, '_')}_ocr`,
     signal,
-    ...(config.provider === 'openrouter' && mimeType === 'application/pdf'
-      ? { extraBody: { plugins: [{ id: 'file-parser' }] } }
-      : {}),
+    ...openRouterPdfPlugin(config, mimeType, options?.pages),
   });
   return presetRunResultFromText(result.text, preset);
 }

@@ -1,9 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import type { ProviderRuntimeConfig } from './types';
-import { getProviderUsage, recordProviderUsage, resetProviderUsage } from './usage';
+import { createProviderExecutionContext, getProviderUsage, ProviderCostLimitError, recordProviderUsage } from './runtime';
 import { estimateProviderRequestCostUsd } from './registry';
-import { createProviderExecutionContext, ProviderCostLimitError } from './runtime';
 
 const openRouterConfig: ProviderRuntimeConfig = {
   provider: 'openrouter',
@@ -12,12 +11,12 @@ const openRouterConfig: ProviderRuntimeConfig = {
   apiKeyEnv: 'OPENROUTER_API_KEY',
   model: 'google/gemini-3.8-flash',
   baseUrl: 'https://openrouter.ai/api/v1',
+  runtime: createProviderExecutionContext(),
 };
-
-beforeEach(() => resetProviderUsage());
 
 describe('provider usage accounting', () => {
   it('treats an explicitly reported zero cost as free when no local prices exist', () => {
+    const runtime = createProviderExecutionContext();
     recordProviderUsage({
       usage: {
         prompt_tokens: 1000,
@@ -29,9 +28,9 @@ describe('provider usage accounting', () => {
       ...openRouterConfig,
       // Unknown model: no built-in price table, so zero remains free.
       model: 'vendor/unknown-free-model',
-    });
+    }, runtime);
 
-    expect(getProviderUsage()).toMatchObject({
+    expect(getProviderUsage(runtime)).toMatchObject({
       requests: 1,
       totalTokens: 1100,
       estimatedCostUsd: 0,
@@ -39,6 +38,7 @@ describe('provider usage accounting', () => {
   });
 
   it('falls back to local pricing when exact cost is zero but tokens were billed', () => {
+    const runtime = createProviderExecutionContext();
     recordProviderUsage({
       usage: {
         prompt_tokens: 1000,
@@ -50,24 +50,26 @@ describe('provider usage accounting', () => {
       ...openRouterConfig,
       inputPricePerMillionUsd: 2,
       outputPricePerMillionUsd: 10,
-    });
+    }, runtime);
 
-    expect(getProviderUsage().estimatedCostUsd).toBe(0.003);
+    expect(getProviderUsage(runtime).estimatedCostUsd).toBe(0.003);
   });
 
   it('uses configured pricing when the provider omits billed cost', () => {
+    const runtime = createProviderExecutionContext();
     recordProviderUsage({
       usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
     }, {
       ...openRouterConfig,
       inputPricePerMillionUsd: 2,
       outputPricePerMillionUsd: 10,
-    });
+    }, runtime);
 
-    expect(getProviderUsage().estimatedCostUsd).toBe(0.003);
+    expect(getProviderUsage(runtime).estimatedCostUsd).toBe(0.003);
   });
 
   it('does not charge cached Kimi input at the uncached rate', () => {
+    const runtime = createProviderExecutionContext();
     recordProviderUsage({
       usage: {
         prompt_tokens: 1_000_000,
@@ -79,9 +81,9 @@ describe('provider usage accounting', () => {
       ...openRouterConfig,
       provider: 'kimi',
       model: 'kimi-k3.1-pro',
-    });
+    }, runtime);
 
-    expect(getProviderUsage()).toMatchObject({
+    expect(getProviderUsage(runtime)).toMatchObject({
       cachedTokens: 250_000,
       estimatedCostUsd: 2.55,
     });
@@ -90,6 +92,7 @@ describe('provider usage accounting', () => {
   it('keeps concurrent job accounting and cost gates isolated', async () => {
     const first = createProviderExecutionContext({ maxCostUsd: 0.001 });
     const second = createProviderExecutionContext({ maxCostUsd: 1 });
+    const unrelated = createProviderExecutionContext();
     recordProviderUsage({ usage: { prompt_tokens: 1, total_tokens: 1, cost: 0.002 } }, openRouterConfig, first);
     recordProviderUsage({ usage: { prompt_tokens: 2, total_tokens: 2, cost: 0.0001 } }, openRouterConfig, second);
 
@@ -97,7 +100,7 @@ describe('provider usage accounting', () => {
     expect(second.getUsage()).toMatchObject({ requests: 1, totalTokens: 2, estimatedCostUsd: 0.0001 });
     await expect(first.waitForRequestSlot()).rejects.toBeInstanceOf(ProviderCostLimitError);
     await expect(second.waitForRequestSlot()).resolves.toBeUndefined();
-    expect(getProviderUsage()).toMatchObject({ requests: 0, estimatedCostUsd: 0 });
+    expect(getProviderUsage(unrelated)).toMatchObject({ requests: 0, estimatedCostUsd: 0 });
   });
 
   it('adds the usage of every chained interaction request', () => {

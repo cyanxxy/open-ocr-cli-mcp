@@ -31,6 +31,7 @@ function config(provider: 'gemini' | 'kimi'): ProviderRuntimeConfig {
     baseUrl: providerDefaultBaseUrl(provider),
     inputPricePerMillionUsd: 100,
     outputPricePerMillionUsd: 200,
+    runtime: createProviderExecutionContext(),
   };
 }
 
@@ -59,11 +60,12 @@ describe('credential probe usage isolation', () => {
     expect(runtime.getUsage().requests).toBe(1);
   });
 
-  it.each(['gemini', 'kimi'] as const)('isolates standalone %s probes from process-wide usage', async (provider) => {
-    const before = getProviderUsage();
+  it.each(['gemini', 'kimi'] as const)('isolates standalone %s probes from unrelated runtimes', async (provider) => {
+    const unrelated = createProviderExecutionContext();
+    const before = getProviderUsage(unrelated);
     await validateProviderCredentials(config(provider));
     await validateProviderCredentials(config(provider));
-    expect(getProviderUsage()).toEqual(before);
+    expect(getProviderUsage(unrelated)).toEqual(before);
   });
 });
 

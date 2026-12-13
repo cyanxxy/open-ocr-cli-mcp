@@ -26,6 +26,7 @@ function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntime
     apiKeyEnv: 'OPEN_OCR_API_KEY',
     model: 'vision-model',
     baseUrl: 'http://127.0.0.1:1/v1',
+    runtime: createProviderExecutionContext(),
     ...overrides,
   };
 }

@@ -33,7 +33,7 @@
       "type": "array",
       "items": {"enum":["extract"]}
     },
-    "inputKinds": {"const":["path","stdin","url"]},
+    "inputKinds": {"const":["path","stdin","base64","url"]},
     "modes": {
       "type": "array",
       "items": {"enum":["simple","template","agentic"]}
@@ -172,11 +172,13 @@
     "limits": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["imageBytes","pdfBytes","pdfPages","customSchemaBytes","customSchemaDepth","request"],
+      "required": ["imageBytes","pdfBytes","pdfPages","selectedPdfPages","inlineBase64Bytes","customSchemaBytes","customSchemaDepth","request"],
       "properties": {
         "imageBytes": {"type":"integer","minimum":1},
         "pdfBytes": {"type":"integer","minimum":1},
         "pdfPages": {"type":"integer","minimum":1},
+        "selectedPdfPages": {"type":"integer","minimum":1},
+        "inlineBase64Bytes": {"type":"integer","minimum":1},
         "customSchemaBytes": {"type":"integer","minimum":1},
         "customSchemaDepth": {"type":"integer","minimum":1},
         "request": {

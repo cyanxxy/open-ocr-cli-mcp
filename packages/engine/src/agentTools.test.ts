@@ -21,7 +21,7 @@ vi.mock('@google/genai', async () => {
 import type { AgentMemory, NormalizedRegion } from './agentTypes';
 import { applyMemoryUpdate } from './agentMemory';
 import { evaluateAgentCompletion } from './agentSchema';
-import { GeminiCostLimitError } from './gemini/requestPolicy';
+import { createProviderExecutionContext, ProviderCostLimitError } from './providers/runtime';
 import {
   AGENT_FUNCTIONS,
   executeAnalyzeDocumentStructure,
@@ -435,6 +435,7 @@ describe('agentTools', () => {
       {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
+        runtime: createProviderExecutionContext(),
         abortSignal: controller.signal,
         regionCropper: mockRegionCropper,
         regionStructuredExtractor: () => Promise.resolve({
@@ -494,7 +495,7 @@ describe('agentTools', () => {
   });
 
   it('propagates region cost-limit errors to the agent loop', async () => {
-    const failure = new GeminiCostLimitError(0.01);
+    const failure = new ProviderCostLimitError(0.01);
     await expect(executeReOcrRegion(
       { region: totalRegion, focus: 'invoice total' },
       'data:application/pdf;base64,ZmFrZQ==',
@@ -503,6 +504,7 @@ describe('agentTools', () => {
       {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
+        runtime: createProviderExecutionContext(),
         regionCropper: mockRegionCropper,
         regionStructuredExtractor: () => Promise.reject(failure),
       },
@@ -605,6 +607,7 @@ describe('agentTools', () => {
       {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
+        runtime: createProviderExecutionContext(),
         thinkingConfig: {
           level: 'MINIMAL',
           includeThoughts: false,
@@ -657,6 +660,7 @@ describe('agentTools', () => {
       {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
+        runtime: createProviderExecutionContext(),
         regionCropper: mockRegionCropper,
       },
     );
@@ -677,6 +681,7 @@ describe('agentTools', () => {
       {
         apiKey: 'test-key',
         model: 'gemini-3.5-flash-lite',
+        runtime: createProviderExecutionContext(),
         regionCropper: mockRegionCropper,
       },
     );
@@ -692,11 +697,22 @@ describe('agentTools', () => {
       'data:application/pdf;base64,ZmFrZQ==',
       'application/pdf',
       createMemory('invoice'),
-      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite' },
+      { apiKey: 'test-key', model: 'gemini-3.5-flash-lite', runtime: createProviderExecutionContext() },
     );
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('Region refinement is not configured');
     expect(mockGenerateContent).not.toHaveBeenCalled();
+  });
+
+  it('reports invalid phone numbers as phone format errors instead of email errors', async () => {
+    const result = await executeExtractFieldsBatch({
+      fields: [{ field_name: 'phone', field_value: '12345', confidence: 0.9, validation_rule: 'phone' }],
+    }, '', '', createMemory('unknown'));
+
+    expect(result.success).toBe(true);
+    expect(result.memoryUpdate?.extractedFields?.phone?.isValid).toBe(false);
+    expect(result.memoryUpdate?.extractedFields?.phone?.validationMessage).toMatch(/phone/i);
+    expect(result.memoryUpdate?.extractedFields?.phone?.validationMessage).not.toMatch(/email/i);
   });
 });

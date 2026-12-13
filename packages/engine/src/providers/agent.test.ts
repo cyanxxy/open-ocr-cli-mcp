@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStep } from '../agentTypes';
 import { providerAgentLoop } from './agent';
 import { ProviderApiError } from './openaiCompatible';
+import { createProviderExecutionContext } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
 
 function response(message: Record<string, unknown>): Response {
@@ -29,6 +30,7 @@ describe('provider agent loop', () => {
           provider: 'openrouter', gateway: 'direct', apiKey: 'secret', apiKeyEnv: 'OPENROUTER_API_KEY',
           model: 'vendor/current-model', baseUrl: 'https://openrouter.ai/api/v1',
           thinkingConfig: { level: 'HIGH', includeThoughts: false }, progress: 'off',
+          runtime: createProviderExecutionContext(),
         },
         { maxIterations: 3, confidenceThreshold: 0.8, maxTokens: 1024, maxDurationMs: 25, throwOnFailure: true },
         () => Promise.resolve({ dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png', width: 1, height: 1 }),
@@ -72,6 +74,7 @@ describe('provider agent loop', () => {
         provider: 'openrouter', gateway: 'direct', apiKey: 'secret', apiKeyEnv: 'OPENROUTER_API_KEY',
         model: 'vendor/current-model', baseUrl: 'https://openrouter.ai/api/v1',
         thinkingConfig: { level: 'HIGH', includeThoughts: false }, progress: 'off',
+        runtime: createProviderExecutionContext(),
       },
       { maxIterations: 3, confidenceThreshold: 0.8, maxTokens: 1024 },
       () => Promise.resolve({ dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png', width: 1, height: 1 }),
@@ -101,6 +104,7 @@ describe('provider agent loop', () => {
         baseUrl: 'https://openrouter.ai/api/v1',
         thinkingConfig: { level: 'HIGH', includeThoughts: false },
         progress: 'standard',
+        runtime: createProviderExecutionContext(),
       },
       {
         maxIterations: 1,
@@ -154,6 +158,7 @@ describe('provider agent loop', () => {
         baseUrl: 'https://openrouter.ai/api/v1',
         thinkingConfig: { level: 'HIGH', includeThoughts: true },
         progress: 'detailed',
+        runtime: createProviderExecutionContext(),
       },
       { maxIterations: 1, confidenceThreshold: 0.8, maxTokens: 4096 },
       () => Promise.resolve({ dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png', width: 1, height: 1 }),
@@ -242,6 +247,7 @@ describe('provider agent loop', () => {
       baseUrl: 'https://api.moonshot.ai/v1',
       thinkingConfig: { level: 'HIGH', includeThoughts: true },
       progress: 'detailed',
+      runtime: createProviderExecutionContext(),
     };
     const generator = providerAgentLoop(
       { name: 'invoice.png', type: 'image/png' },
@@ -343,6 +349,7 @@ describe('provider agent loop', () => {
       baseUrl: 'https://openrouter.ai/api/v1',
       thinkingConfig: { level: 'HIGH', includeThoughts: false },
       progress: 'standard',
+      runtime: createProviderExecutionContext(),
     };
     const generator = providerAgentLoop(
       { name: 'form.png', type: 'image/png' },
@@ -384,5 +391,44 @@ describe('provider agent loop', () => {
       provider: { require_parameters: true },
     });
     expect(regionBody.response_format.json_schema).not.toHaveProperty('strict');
+  });
+
+  it('forwards custom instructions and pre-rendered multi-page MediaInput arrays', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(response({ role: 'assistant', content: 'Done.' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const config: ProviderRuntimeConfig = {
+      provider: 'kimi',
+      gateway: 'direct',
+      apiKey: 'secret',
+      apiKeyEnv: 'MOONSHOT_API_KEY',
+      model: 'kimi-k2.6',
+      baseUrl: 'https://api.moonshot.ai/v1',
+      thinkingConfig: { level: 'HIGH' },
+      runtime: createProviderExecutionContext(),
+    };
+    const generator = providerAgentLoop(
+      { name: 'report.pdf', type: 'application/pdf' },
+      'data:application/pdf;base64,JVBERg==',
+      config,
+      {
+        maxIterations: 1,
+        confidenceThreshold: 0.8,
+        maxTokens: 2048,
+        instructions: 'Focus on page totals.',
+        pages: [
+          { dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png' },
+          { dataUrl: 'data:image/png;base64,AQ==', mimeType: 'image/png' },
+        ],
+      },
+      () => Promise.resolve({ dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png', width: 1, height: 1 }),
+    );
+    let state = await generator.next();
+    while (!state.done) state = await generator.next();
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    const rawBody = typeof init?.body === 'string' ? init.body : '';
+    const body = JSON.parse(rawBody) as { messages: Array<{ role: string; content: unknown }> };
+    expect(typeof body.messages[0]?.content === 'string' ? body.messages[0].content : '').toContain('Focus on page totals.');
+    const userContent = body.messages[1]?.content as Array<{ type: string }>;
+    expect(userContent.filter((part) => part.type === 'image_url')).toHaveLength(2);
   });
 });

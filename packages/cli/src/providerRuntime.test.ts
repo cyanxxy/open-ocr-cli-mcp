@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { recordGeminiUsage, recordGeminiInteractionUsage } from '@open-ocr/engine/gemini';
+import { recordGeminiUsage } from '@open-ocr/engine/gemini';
 import { createProviderExecutionContext, ProviderCostLimitError } from '@open-ocr/engine/providers';
 import { resolveCliOptions } from './config';
 import { providerRuntimeConfig } from './providerRuntime';
@@ -16,7 +16,7 @@ describe('provider runtime pricing', () => {
     } }, 'gemini-3.8-flash', runtime);
     expect(runtime.getUsage().estimatedCostUsd).toBe(0.14);
     await expect(runtime.waitForRequestSlot()).resolves.toBeUndefined();
-    recordGeminiInteractionUsage({ usage: {
+    recordGeminiUsage({ usage: {
       total_input_tokens: 1_000, total_output_tokens: 100, total_thought_tokens: 100,
     } }, 'gemini-3.8-flash', runtime);
     expect(runtime.getUsage().estimatedCostUsd).toBe(0.28);

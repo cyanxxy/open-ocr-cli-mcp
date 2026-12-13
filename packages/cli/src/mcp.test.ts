@@ -333,13 +333,18 @@ describe('Open OCR MCP server', () => {
 
       const tools = await request(2, 'tools/list', { _meta: modernMeta() });
       expect(tools.result).toMatchObject({ ttlMs: 3_600_000, cacheScope: 'public' });
-      const listed = tools.result?.tools as Array<{ name: string; inputSchema?: { properties?: { inputs?: { items?: { properties?: Record<string, unknown> } } } }; outputSchema?: { type?: string } }>;
-      expect(listed.map((tool) => tool.name)).toEqual(['ocr_capabilities', 'ocr_read_artifact', 'ocr_extract', 'ocr_run_agentic', 'ocr_web']);
+      const listed = tools.result?.tools as Array<{ name: string; inputSchema?: { properties?: { inputs?: { items?: { anyOf?: Array<{ properties?: Record<string, unknown> }>; oneOf?: Array<{ properties?: Record<string, unknown> }> } } } }; outputSchema?: { type?: string } }>;
+      expect(listed.map((tool) => tool.name)).toEqual([
+        'ocr_capabilities', 'ocr_read_artifact', 'ocr_inspect', 'ocr_status', 'ocr_doctor',
+        'ocr_extract', 'ocr_run_agentic', 'ocr_web',
+      ]);
       expect(listed.every((tool) => tool.outputSchema?.type === 'object')).toBe(true);
-      expect(listed.find((tool) => tool.name === 'ocr_extract')?.inputSchema?.properties?.inputs?.items?.properties).toMatchObject({
-        type: { const: 'path' },
-        path: { type: 'string' },
-      });
+      const extractItems = listed.find((tool) => tool.name === 'ocr_extract')?.inputSchema?.properties?.inputs?.items;
+      const variants = extractItems?.oneOf ?? extractItems?.anyOf ?? [];
+      expect(variants.map((v) => v.properties)).toEqual([
+        expect.objectContaining({ type: { const: 'path', type: 'string' }, path: expect.objectContaining({ type: 'string' }) as unknown }),
+        expect.objectContaining({ type: { const: 'base64', type: 'string' }, data: expect.objectContaining({ type: 'string' }) as unknown }),
+      ]);
 
       const read = await request(3, 'resources/read', {
         uri: 'open-ocr://capabilities',
@@ -384,7 +389,7 @@ describe('Open OCR MCP server', () => {
       // Proof the guard is not merely slow: a later request still gets served,
       // so nothing consumed the channel.
       const tools = await request(2, 'tools/list', { _meta: modernMeta() });
-      expect((tools.result?.tools as unknown[]).length).toBe(5);
+      expect((tools.result?.tools as unknown[]).length).toBe(8);
     });
 
     it('refuses an unrecognized tool argument instead of dropping it', async () => {
@@ -570,7 +575,7 @@ describe('Open OCR MCP server', () => {
 
       const tools = await request(2, 'tools/list', { _meta: modernMeta() });
       expect(tools.error).toBeUndefined();
-      expect((tools.result?.tools as unknown[]).length).toBe(5);
+      expect((tools.result?.tools as unknown[]).length).toBe(8);
     });
 
     it('checks the declared protocol version on every request, not only the first', async () => {
@@ -1681,6 +1686,146 @@ describe('Open OCR MCP server', () => {
       expect(JSON.parse((built.content[0] as { text: string }).text)).toMatchObject({
         documents: [{ content: { markdown: 'Invoice total: €14.00' } }],
       });
+    });
+  });
+
+  describe('new agent MCP tools and extended request options', () => {
+    it('supports maxTokens, pages, instructions, schema on web, and inline base64 inputs', () => {
+      const b64 = Buffer.from(JPEG_BYTES).toString('base64');
+      expect(buildExtractMcpRequest({
+        inputs: [{ type: 'base64', data: b64, mimeType: 'image/jpeg', name: 'shot.jpg' }],
+        pages: '1-2',
+        maxTokens: 4096,
+      })).toMatchObject({
+        inputs: [{ type: 'base64', data: b64, mimeType: 'image/jpeg', name: 'shot.jpg' }],
+        extraction: { pages: '1-2', maxTokens: 4096 },
+      });
+      expect(buildAgenticMcpRequest({
+        inputs: [{ type: 'base64', data: b64, mimeType: 'image/jpeg' }],
+        pages: '1',
+        instructions: ['Focus on line items'],
+      })).toMatchObject({
+        extraction: { mode: 'agentic', pages: '1', instructions: ['Focus on line items'] },
+      });
+      expect(buildWebMcpRequest({
+        urls: ['https://example.com'],
+        maxTokens: 2048,
+        instructions: ['Extract prices'],
+        schema: { type: 'object', properties: { price: { type: 'string' } } },
+        contentFormat: 'json',
+      })).toMatchObject({
+        extraction: { mode: 'simple', maxTokens: 2048, instructions: ['Extract prices'], contentFormat: 'json' },
+      });
+    });
+
+    it('exposes ocr_inspect, ocr_status, and ocr_doctor with cwd confinement and no secret leaks', async () => {
+      const cwd = await mkdtemp(path.join(tmpdir(), 'open-ocr-mcp-new-'));
+      cleanupPaths.push(cwd);
+      await writeFile(path.join(cwd, 'scan.jpg'), JPEG_BYTES);
+      const outDir = path.join(cwd, 'batch-out');
+      await mkdir(outDir, { recursive: true });
+      const artifact = path.join(outDir, 'scan.md');
+      await writeFile(artifact, '# ok\n');
+      await writeFile(path.join(outDir, '.open-ocr-manifest.json'), JSON.stringify({
+        version: 1,
+        entries: {
+          [path.join(cwd, 'scan.jpg')]: {
+            fingerprint: 'abc', status: 'succeeded', outputFiles: [artifact], completedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      }));
+      vi.stubEnv('GEMINI_API_KEY', 'AIzaSyFakeSecretValueForDoctorCheck12345');
+
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const server = createOcrMcpServer('5.0.0', cwd);
+      await server.connect(serverTransport);
+      closeCallbacks.push(async () => { await clientTransport.close(); await server.close(); });
+
+      const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+      clientTransport.onmessage = (msg) => {
+        const rec = msg as unknown as Record<string, unknown>;
+        if (typeof rec.id === 'number') pending.get(rec.id)?.(rec);
+      };
+      await clientTransport.start();
+      const callTool = (id: number, name: string, args: Record<string, unknown>) => new Promise<Record<string, unknown>>((resolve) => {
+        pending.set(id, resolve);
+        void clientTransport.send({
+          jsonrpc: '2.0', id, method: 'tools/call',
+          params: {
+            name, arguments: args,
+            _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+          },
+        });
+      });
+
+      const inspected = await callTool(1, 'ocr_inspect', {
+        inputs: [
+          { type: 'path', path: 'scan.jpg' },
+          { type: 'base64', data: Buffer.from(JPEG_BYTES).toString('base64'), mimeType: 'image/jpeg', name: 'inline.jpg' },
+        ],
+      });
+      expect(inspected.result).toMatchObject({
+        structuredContent: {
+          totalFiles: 2,
+          validFiles: 2,
+          invalidFiles: 0,
+          files: [
+            expect.objectContaining({ valid: true, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) as unknown }),
+            expect.objectContaining({ valid: true, sha256: expect.stringMatching(/^[a-f0-9]{64}$/u) as unknown }),
+          ],
+        },
+      });
+
+      const escapedInspect = await callTool(2, 'ocr_inspect', { inputs: [{ type: 'path', path: '../outside.jpg' }] });
+      expect(escapedInspect.result).toMatchObject({ isError: true });
+
+      const statusRes = await callTool(3, 'ocr_status', { outputDirectory: 'batch-out' });
+      expect(statusRes.result).toMatchObject({
+        structuredContent: { healthy: true, manifestPresent: true, counts: { succeeded: 1 } },
+      });
+
+      // When outputDirectory is omitted over MCP, ocr_status inspects the latest .open-ocr-results/<runId>.
+      const mcpResultDir = path.join(cwd, '.open-ocr-results', 'run-latest');
+      await mkdir(mcpResultDir, { recursive: true });
+      const mcpArtifact = path.join(mcpResultDir, 'scan.md');
+      await writeFile(mcpArtifact, '# mcp\n');
+      await writeFile(path.join(mcpResultDir, '.open-ocr-manifest.json'), JSON.stringify({
+        version: 1,
+        entries: {
+          [path.join(cwd, 'scan.jpg')]: {
+            fingerprint: 'fp-mcp', status: 'succeeded', outputFiles: [mcpArtifact], completedAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+      }));
+      const defaultStatusRes = await callTool(31, 'ocr_status', {});
+      expect(defaultStatusRes.result).toMatchObject({
+        structuredContent: { healthy: true, manifestPresent: true, counts: { succeeded: 1 } },
+      });
+
+      const escapedStatus = await callTool(4, 'ocr_status', { outputDirectory: '../outside' });
+      expect(escapedStatus.result).toMatchObject({ isError: true });
+
+      const doctorRes = await callTool(5, 'ocr_doctor', { noConfig: true });
+      expect(doctorRes.result).toMatchObject({
+        structuredContent: { ok: true, provider: 'gemini', apiKey: { ok: true, environmentVariable: 'GEMINI_API_KEY' } },
+      });
+      expect(JSON.stringify(doctorRes)).not.toContain('AIzaSyFakeSecretValueForDoctorCheck12345');
+
+      const base64DryRun = await callTool(6, 'ocr_extract', {
+        inputs: [{ type: 'base64', data: Buffer.from(JPEG_BYTES).toString('base64'), mimeType: 'image/jpeg', name: 'inline.jpg' }],
+        dryRun: true, noConfig: true, delivery: 'inline',
+      });
+      expect(base64DryRun.result).toMatchObject({
+        structuredContent: { ok: true, status: 'validated', total: 1 },
+      });
+
+      // Oversized base64 input is rejected by tool schema validation without dropping the session.
+      const hugeBase64 = await callTool(7, 'ocr_inspect', {
+        inputs: [{ type: 'base64', data: 'A'.repeat(7_000_004), mimeType: 'image/png', name: 'huge.png' }],
+      });
+      expect(hugeBase64.result).toMatchObject({ isError: true });
+      const stillAlive = await callTool(8, 'ocr_capabilities', {});
+      expect(stillAlive.result).toMatchObject({ structuredContent: { workingDirectory: cwd } });
     });
   });
 

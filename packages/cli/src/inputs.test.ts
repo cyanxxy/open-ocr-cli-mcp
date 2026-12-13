@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { copyFile, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,14 +8,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { resolveCliOptions } from './config';
 import {
+  assertPagesWithinDocument,
   DEFAULT_STDIN_NAME,
   describeDiscoverySkips,
   detectMimeType,
   discoverInputSet,
   inputContentSha256,
   inputFingerprint,
+  inspectResolvedInputs,
+  parsePageSelection,
   readAndValidateInput,
   readStdin,
+  resolveBase64Input,
   stdinDisplayPath,
 } from './inputs';
 import type { ResolvedCliOptions, ResolvedInput } from './types';
@@ -457,8 +462,9 @@ describe('CLI input discovery', () => {
     const [input] = await discoverInputs([target], options);
     const result = await readAndValidateInput(input);
     expect(result.dataUrl).toMatch(/^data:image\/jpeg;base64,/);
-    expect(inputFingerprint(input, 'simple')).toBe(inputFingerprint(input, 'simple'));
-    expect(inputFingerprint(input, 'simple')).not.toBe(inputFingerprint(input, 'agentic'));
+    const sha = await inputContentSha256(input);
+    expect(inputFingerprint(input, 'simple', sha)).toBe(inputFingerprint(input, 'simple', sha));
+    expect(inputFingerprint(input, 'simple', sha)).not.toBe(inputFingerprint(input, 'agentic', sha));
 
     await writeFile(target, 'not an image');
     await expect(readAndValidateInput(input)).rejects.toThrow('does not match its declared type');
@@ -476,12 +482,15 @@ describe('CLI input discovery', () => {
     });
   });
 
-  it('content-addresses stdin fingerprints and document names', () => {
+  it('content-addresses stdin fingerprints and document names', async () => {
     const first = stdinInput(new Uint8Array([1, 2, 3]), 'image/png', 'first.png');
     const differentContent = stdinInput(new Uint8Array([9, 8, 7]), 'image/png', 'first.png');
     const differentName = stdinInput(new Uint8Array([1, 2, 3]), 'image/png', 'second.png');
-    expect(inputFingerprint(first, 'simple')).not.toBe(inputFingerprint(differentContent, 'simple'));
-    expect(inputFingerprint(first, 'simple')).not.toBe(inputFingerprint(differentName, 'simple'));
+    const firstSha = await inputContentSha256(first);
+    const diffSha = await inputContentSha256(differentContent);
+    const diffNameSha = await inputContentSha256(differentName);
+    expect(inputFingerprint(first, 'simple', firstSha)).not.toBe(inputFingerprint(differentContent, 'simple', diffSha));
+    expect(inputFingerprint(first, 'simple', firstSha)).not.toBe(inputFingerprint(differentName, 'simple', diffNameSha));
   });
 
   it('classifies structurally invalid PDFs as input errors', async () => {
@@ -582,9 +591,80 @@ describe('stdin document identity', () => {
     // so naming a document must not move it to a different manifest entry.
     const named = await discoverPipedStdin(PNG_BYTES, { stdinName: 'piped-card.png' });
     expect(named.absolutePath).toBeUndefined();
-    expect(inputFingerprint(named, 'simple')).toBe(inputFingerprint(
+    const sha = await inputContentSha256(named);
+    expect(inputFingerprint(named, 'simple', sha)).toBe(inputFingerprint(
       { ...named, displayPath: '<stdin>' },
       'simple',
+      sha,
     ));
+  });
+});
+
+describe('page selection, base64 inputs, inspect, and FIFO guards', () => {
+  it('parses, sorts, deduplicates, and bounds 1-based page selections', () => {
+    expect(parsePageSelection('1')).toEqual([1]);
+    expect(parsePageSelection('5, 1-3, 2')).toEqual([1, 2, 3, 5]);
+    expect(() => parsePageSelection('')).toThrow(/cannot be empty/u);
+    expect(() => parsePageSelection('0')).toThrow(/Invalid page range/u);
+    expect(() => parsePageSelection('5-2')).toThrow(/Invalid page range/u);
+    expect(() => parsePageSelection('abc')).toThrow(/Invalid page selection/u);
+    expect(() => parsePageSelection('1-60')).toThrow(/maximum of 50 pages/u);
+    expect(() => assertPagesWithinDocument([1, 2], 2, 'doc.pdf')).not.toThrow();
+    expect(() => assertPagesWithinDocument([1, 3], 2, 'doc.pdf')).toThrow(/has 2 pages.*out of range/u);
+  });
+
+  it('resolves valid inline base64 inputs and rejects invalid data or unsafe filenames', () => {
+    const raw = Buffer.from(PNG_BYTES).toString('base64');
+    const resolved = resolveBase64Input({ data: `data:image/png;base64,${raw}`, mimeType: 'image/png', name: 'page.png' });
+    expect(resolved).toMatchObject({ displayPath: 'page.png', mimeType: 'image/png', size: PNG_BYTES.byteLength });
+    expect(() => resolveBase64Input({ data: '', mimeType: 'image/png' })).toThrow(/cannot be empty/u);
+    expect(() => resolveBase64Input({ data: 'not!base64!', mimeType: 'image/png' })).toThrow(/invalid base64/u);
+    expect(() => resolveBase64Input({ data: raw, mimeType: 'image/png', name: '../escape.png' })).toThrow(/without path separators/u);
+    expect(() => resolveBase64Input({ data: raw, mimeType: 'image/png', name: '.hidden.png' })).toThrow(/non-hidden filename/u);
+    expect(() => resolveBase64Input({ data: 'A'.repeat(7_000_000), mimeType: 'image/png' })).toThrow(/exceeds the 5MB limit/u);
+  });
+
+  it('inspects images, PDFs, and corrupt files without calling any provider', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'open-ocr-inspect-'));
+    try {
+      const pngPath = path.join(dir, 'invoice.png');
+      const pdfPath = path.join(dir, 'invoice.pdf');
+      const badPath = path.join(dir, 'bad.jpg');
+      await copyFile(path.resolve(process.cwd(), 'evals/corpus/raster/invoice.png'), pngPath);
+      await copyFile(path.resolve(process.cwd(), 'evals/corpus/invoice.pdf'), pdfPath);
+      await writeFile(badPath, 'not a jpeg');
+      const discovered = await discoverInputSet([pngPath, pdfPath, badPath], resolveCliOptions({ quiet: true }, {}, dir));
+      const report = await inspectResolvedInputs(discovered.inputs);
+      expect(report).toMatchObject({ totalFiles: 3, validFiles: 2, invalidFiles: 1 });
+      const pngReport = report.files.find((f) => f.path.endsWith('invoice.png'));
+      expect(pngReport?.valid).toBe(true);
+      expect(pngReport?.width).toBeGreaterThan(0);
+      expect(pngReport?.height).toBeGreaterThan(0);
+      expect(pngReport?.sha256).toMatch(/^[a-f0-9]{64}$/u);
+      const pdfReport = report.files.find((f) => f.path.endsWith('invoice.pdf'));
+      expect(pdfReport?.valid).toBe(true);
+      expect(pdfReport?.pageCount).toBeGreaterThanOrEqual(1);
+      expect(pdfReport?.sha256).toMatch(/^[a-f0-9]{64}$/u);
+      const badReport = report.files.find((f) => f.path.endsWith('bad.jpg'));
+      expect(badReport?.valid).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses FIFO pipes without blocking in readAndValidateInput and inputContentSha256', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'open-ocr-fifo-'));
+    try {
+      const fifo = path.join(dir, 'pipe.png');
+      execFileSync('mkfifo', [fifo]);
+      const fakeInput: ResolvedInput = {
+        absolutePath: fifo, displayPath: 'pipe.png', relativePath: 'pipe.png',
+        name: 'pipe.png', mimeType: 'image/png', size: 16, mtimeMs: 0,
+      };
+      await expect(readAndValidateInput(fakeInput)).rejects.toThrow(/not a regular file/u);
+      await expect(inputContentSha256(fakeInput)).resolves.toBe('unreadable:ENOTREG');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

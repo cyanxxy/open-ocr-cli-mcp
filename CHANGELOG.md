@@ -1,5 +1,89 @@
 # Changelog
 
+## 6.0.0 - 2026-12-13
+
+A major release. It adds inline `base64` inputs, PDF page selection
+(`--pages`), `inspect`, and the read-only MCP tools `ocr_inspect`, `ocr_status`,
+and `ocr_doctor`. It also removes `--force-unlock`, the v1 resume fingerprint
+fallback, and the legacy `Gemini*` engine aliases. Scripts that still pass
+`--force-unlock`, and resumes of batches whose state still carries the old
+mtime fingerprint, need attention; review the breaking section first. The
+GitHub Action's moving major tag is now `v6`; `v5` stays on 5.0.0.
+
+### Added
+- **PDF page selection (`--pages` / `extraction.pages`)**: Select 1-based page
+  numbers and ranges (for example `1-3,5`, up to 50 pages per document,
+  advertised in `capabilities.limits.selectedPdfPages`) across `simple`,
+  `template`, and `agentic` modes, validated during `--dry-run`, covered by
+  resume fingerprints, and reported as `selectedPages`.
+- **Inline `base64` inputs**: Protocol v2 (`run`) and MCP tools (`ocr_extract`,
+  `ocr_run_agentic`, `ocr_inspect`) accept `{ "type": "base64", "data",
+  "mimeType", "name?" }` payloads up to **5 MB decoded** (7,000,000 characters;
+  `capabilities.limits.inlineBase64Bytes`).
+- **`open-ocr-cli inspect <inputs...> --json`**: Local, credential-free file
+  inspection reporting MIME type, byte size, EXIF-oriented image dimensions, PDF
+  page count, SHA-256 hash, and validity.
+- **Read-only MCP tools**: Added `ocr_inspect`, `ocr_status` (defaults to the
+  latest `.open-ocr-results/<runId>` directory), and `ocr_doctor`, all confined
+  to the server working directory with strict output schemas and secret
+  scrubbing.
+- **Universal instructions & structured Web OCR**: `--instruction` /
+  `extraction.instructions` now works across `simple`, `template`, `agentic`,
+  and `web`; `web` and `ocr_web` now support `--schema` / `schema` /
+  `schemaPath` and `--max-tokens`.
+
+### Changed (breaking / removed)
+- Removed `--force-unlock` (stale batch locks from dead or reused PIDs are
+  reclaimed automatically with a warning).
+- Removed legacy v1 mtime resume fingerprint upgrade fallback (SHA-256 content
+  fingerprints are the sole resume format).
+- Removed legacy `Gemini*` runtime aliases and the process-global default
+  `ProviderExecutionContext`; every engine client config and runtime helper now
+  requires an explicit per-job `ProviderExecutionContext`.
+- Raised the `run --request` envelope limit to **8 MB** (to accommodate 5 MB
+  decoded inline base64 payloads) and the MCP stdio read buffer to **32 MiB** so
+  oversized caller payloads return a clean validation error instead of dropping
+  the connection.
+
+### Fixed
+- **pdf.js CJK & standard fonts**: Pass `cMapUrl`, `cMapPacked: true`, and
+  `standardFontDataUrl` alongside `wasmUrl` to `pdfjs.getDocument`, preventing
+  blank renders on PDFs with non-embedded CJK or standard fonts.
+- **Streaming EXIF auto-orientation**: Replaced full-bitmap `.rotate().raw()`
+  decoding with single-pipeline `sharp().autoOrient().extract()` so EXIF-rotated
+  crops match visual coordinates without allocating gigabytes on large photos.
+- **Per-document base64 failure isolation**: One malformed or invalid base64
+  input fails only its own document record instead of aborting sibling inputs;
+  base64 input names are validated in the request and MCP schemas.
+- **Strict `--pages` region crops**: Agentic `re_ocr_region` crops against
+  selected PDF pages now match only the requested original page number and
+  reject unselected pages instead of cropping the wrong page or full PDF.
+- **OpenAI-compatible network retries**: Retry `EPIPE`, `ENOTFOUND`,
+  `UND_ERR_CLOSED`, and `TypeError` `"fetch failed"` drops instead of aborting
+  on the first unrecognized error code in the cause chain.
+- **Untrusted document framing**: Framed document/web text and agent follow-up
+  extracted values (`<extracted_data>`) as untrusted data across extraction
+  prompts.
+- **Early agent stop cancellation**: Disposing `createAgentDeadline` when a
+  consumer exits the agent generator early now aborts the run signal immediately
+  so in-flight turns cannot continue making paid calls.
+- **Web `--max-tokens`, prototype-safe prices, and hardening**: Replaced the
+  `32768` sentinel in `web.ts` with explicit `maxTokensExplicit` tracking,
+  guarded price and reasoning lookups with `Object.hasOwn`, prevented FIFO/device
+  hangs on regular file reads, hardened SSRF/redaction/CSV formula escaping, and
+  lazy-loaded heavy CLI dependencies (`sharp`, `@napi-rs/canvas`, `@clack/prompts`,
+  and subcommand modules).
+
+### Security
+- Runtime dependencies now require patched `glob` 14.0.9+ (unbounded `ignore`
+  brace expansion and absolute `ignore` bypass when `cwd` contains braces) and
+  `minimatch` 11.0.13+ (quadratic wildcard compile time, unbounded pattern
+  cache, and inexact `escape()`). The lockfile also picks up patched
+  `cross-spawn`, `ws`, and `protobufjs` in development and provider SDK
+  dependencies.
+
+[Full comparison](https://github.com/cyanxxy/open-ocr-cli-mcp/compare/v5.0.0...v6.0.0)
+
 ## 5.0.0 - 2026-11-22
 
 A major release: Node.js 20 is no longer supported (it reached end of life on

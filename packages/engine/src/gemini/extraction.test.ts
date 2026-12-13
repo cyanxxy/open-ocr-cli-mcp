@@ -7,12 +7,12 @@ vi.mock('./client', async () => {
   return { ...actual, getGenAIClient: mockGetClient };
 });
 
+import { createProviderExecutionContext, getProviderUsage } from '../providers/runtime';
 import { extractStructuredDataFromFile, extractTextFromFile } from './extraction';
-import { OcrError, OcrErrorType } from './types';
-import { getGeminiUsage, resetGeminiUsage } from './usage';
+import { OcrError, OcrErrorType, type GeminiClientConfig } from './types';
 
 const FILE_DATA = 'data:image/png;base64,ZmFrZQ==';
-const CLIENT = { apiKey: 'k', model: 'gemini-3.8-flash' as const };
+let CLIENT: GeminiClientConfig = { apiKey: 'k', model: 'gemini-3.8-flash', runtime: createProviderExecutionContext() };
 
 function mockGenerate(response: unknown) {
   const generateContent = vi.fn<(request: {
@@ -27,7 +27,7 @@ function mockGenerate(response: unknown) {
 describe('extractTextFromFile — output contract', () => {
   beforeEach(() => {
     mockGetClient.mockReset();
-    resetGeminiUsage();
+    CLIENT = { apiKey: 'k', model: 'gemini-3.8-flash', runtime: createProviderExecutionContext() };
   });
   afterEach(() => vi.restoreAllMocks());
 
@@ -118,7 +118,7 @@ describe('extractTextFromFile — output contract', () => {
     const call = generateContent.mock.calls[0][0];
     expect(call.config.responseMimeType).toBe('application/json');
     expect(call.config.responseJsonSchema).toEqual(schema);
-    expect(getGeminiUsage().estimatedCostUsd).toBeGreaterThan(0);
+    expect(getProviderUsage(CLIENT.runtime).estimatedCostUsd).toBeGreaterThan(0);
   });
 
   describe('extractStructuredDataFromFile — schema rejections', () => {
@@ -288,90 +288,22 @@ describe('extractTextFromFile — output contract', () => {
     await expect(extractTextFromFile(FILE_DATA, 'image/png', CLIENT)).rejects.toThrow(/incomplete output/i);
   });
 
-  it('H-03: with streaming callbacks, a failure rejects AND notifies onError (never empty success)', async () => {
-    const generateContentStream = vi.fn().mockRejectedValue(new Error('network down'));
-    mockGetClient.mockReturnValue({ models: { generateContentStream } });
-    const onError = vi.fn();
-    const onComplete = vi.fn();
-
-    await expect(
-      extractTextFromFile(FILE_DATA, 'image/png', CLIENT, undefined, undefined, { onError, onComplete }),
-    ).rejects.toThrow(/network down/);
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onComplete).not.toHaveBeenCalled();
-  });
-
-  it('records usage metadata from the final streaming chunk', async () => {
-    async function* chunks() {
-      await Promise.resolve();
-      await Promise.resolve();
-      yield { text: '{"title":"T",' };
-      yield {
-        text: '"sections":[]}',
-        candidates: [{ finishReason: 'STOP' }],
-        usageMetadata: {
-          promptTokenCount: 10,
-          candidatesTokenCount: 5,
-          totalTokenCount: 15,
-        },
-      };
-    }
-    const generateContentStream = vi.fn().mockResolvedValue(chunks());
-    mockGetClient.mockReturnValue({ models: { generateContentStream } });
-
-    await extractTextFromFile(
-      FILE_DATA,
-      'image/png',
-      CLIENT,
-      undefined,
-      { structuredOutput: true },
-      { onProgress: vi.fn() },
-    );
-
-    expect(getGeminiUsage()).toEqual(expect.objectContaining({
+  it('records usage metadata from generateContent responses', async () => {
+    mockGenerate({
+      text: '{"title":"T","sections":[]}',
+      candidates: [{ finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 10,
+        candidatesTokenCount: 5,
+        totalTokenCount: 15,
+      },
+    });
+    await extractTextFromFile(FILE_DATA, 'image/png', CLIENT, undefined, { structuredOutput: true });
+    expect(getProviderUsage(CLIENT.runtime)).toEqual(expect.objectContaining({
       requests: 1,
       inputTokens: 10,
       outputTokens: 5,
       totalTokens: 15,
     }));
-  });
-
-  it('rejects a streaming result whose final chunk reports MAX_TOKENS', async () => {
-    async function* chunks() {
-      await Promise.resolve();
-      yield { text: '# Partial document' };
-      yield { text: '\ntruncated', candidates: [{ finishReason: 'MAX_TOKENS' }] };
-    }
-    mockGetClient.mockReturnValue({
-      models: { generateContentStream: vi.fn().mockResolvedValue(chunks()) },
-    });
-
-    await expect(extractTextFromFile(
-      FILE_DATA,
-      'image/png',
-      CLIENT,
-      undefined,
-      undefined,
-      { onProgress: vi.fn() },
-    )).rejects.toThrow(/incomplete output/i);
-  });
-
-  it('rejects a streaming result that ends without a terminal finish reason', async () => {
-    async function* chunks() {
-      await Promise.resolve();
-      yield { text: '# Possibly truncated', candidates: [{}] };
-    }
-    mockGetClient.mockReturnValue({
-      models: { generateContentStream: vi.fn().mockResolvedValue(chunks()) },
-    });
-
-    await expect(extractTextFromFile(
-      FILE_DATA,
-      'image/png',
-      CLIENT,
-      undefined,
-      undefined,
-      { onProgress: vi.fn() },
-    )).rejects.toThrow(/without a terminal STOP/i);
   });
 });

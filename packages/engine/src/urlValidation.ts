@@ -2,17 +2,17 @@ import ipaddr from 'ipaddr.js';
 
 const SUPPORTED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 
-// audit H-08: Gemini's URL Context only supports publicly-accessible HTTP/HTTPS
-// URLs. We reject anything that targets the local machine, a private network, or
-// a tunnelling host, and anything that smuggles credentials in the authority.
-// This is defense-in-depth against SSRF-style abuse and avoids handing the model
-// URLs it can never legitimately fetch.
+const BLOCKED_EXACT_HOSTNAMES = new Set([
+  'localhost',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
 
-const LOOPBACK_HOSTNAMES = new Set(['localhost']);
-
-// Hostname suffixes for public tunnelling services that expose otherwise-private
-// origins. Gemini URL Context does not support these.
-const TUNNELING_HOST_SUFFIXES = [
+const BLOCKED_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
   '.ngrok.io',
   '.ngrok-free.app',
   '.ngrok.app',
@@ -20,36 +20,33 @@ const TUNNELING_HOST_SUFFIXES = [
   '.pinggy.io',
   '.pinggy.link',
   '.pinggy.online',
-  '.loca.lt', // localtunnel
+  '.loca.lt',
 ];
 
 /** Return true only for globally routable IPv4 or IPv6 addresses. */
 export function isPublicIpAddress(address: string): boolean {
-  const normalized = address.replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
+  const normalized = address.replace(/^\[|\]$/gu, '').toLowerCase();
   if (!ipaddr.isValid(normalized)) return false;
   const parsed = ipaddr.parse(normalized);
-  // Never follow IPv4-mapped IPv6 answers. Hexadecimal forms such as
-  // ::ffff:7f00:1 have historically bypassed dotted-quad-only filters.
-  if (parsed instanceof ipaddr.IPv6 && parsed.isIPv4MappedAddress()) return false;
-  // Nor the deprecated IPv4-compatible block ::/96 (RFC 4291 2.5.5.1), which
-  // ipaddr.js labels unicast: the URL parser turns [::127.0.0.1] into
-  // [::7f00:1], and ::a9fe:a9fe embeds the cloud metadata address.
-  if (parsed instanceof ipaddr.IPv6 && parsed.parts.slice(0, 6).every((part) => part === 0)) return false;
+  if (parsed instanceof ipaddr.IPv6) {
+    // Reject IPv4-mapped (::ffff:7f00:1) and deprecated IPv4-compatible (::/96) addresses.
+    if (parsed.isIPv4MappedAddress() || parsed.parts.slice(0, 6).every((part) => part === 0)) {
+      return false;
+    }
+  }
   return parsed.range() === 'unicast';
 }
 
-function isTunnelingHost(hostname: string): boolean {
-  const lowered = hostname.toLowerCase();
-  return TUNNELING_HOST_SUFFIXES.some((suffix) => lowered === suffix.slice(1) || lowered.endsWith(suffix));
+function isBlockedHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/u, '');
+  if (!normalized || BLOCKED_EXACT_HOSTNAMES.has(normalized)) return true;
+  return BLOCKED_HOST_SUFFIXES.some((suffix) => normalized === suffix.slice(1) || normalized.endsWith(suffix));
 }
 
 /**
- * Parse a URL and return it only when it is a publicly-fetchable HTTP/HTTPS URL
- * that Gemini's URL Context can actually retrieve. Returns null otherwise.
- *
- * audit H-08: in addition to the http(s) scheme check, this rejects embedded
- * credentials, loopback/localhost, private/link-local/CGNAT IP ranges, and known
- * tunnelling hosts.
+ * Parse a URL and return it only when it is a publicly-fetchable HTTP/HTTPS URL.
+ * Rejects embedded credentials, localhost / *.localhost, private/link-local/CGNAT IPs,
+ * cloud metadata hosts, internal suffixes, and public tunneling services.
  */
 export function parseSupportedHttpUrl(value: string): URL | null {
   let parsed: URL;
@@ -58,34 +55,14 @@ export function parseSupportedHttpUrl(value: string): URL | null {
   } catch {
     return null;
   }
-
-  if (!SUPPORTED_URL_PROTOCOLS.has(parsed.protocol)) {
+  if (!SUPPORTED_URL_PROTOCOLS.has(parsed.protocol) || parsed.username || parsed.password) {
     return null;
   }
-
-  // Reject credentials smuggled into the authority (user:pass@host).
-  if (parsed.username || parsed.password) {
-    return null;
-  }
-
   const hostname = parsed.hostname.toLowerCase();
-  if (!hostname) {
-    return null;
-  }
+  if (!hostname || isBlockedHostname(hostname)) return null;
 
-  if (LOOPBACK_HOSTNAMES.has(hostname)) {
-    return null;
-  }
-
-  const unwrappedHostname = hostname.replace(/^\[/, '').replace(/\]$/, '');
-  if (ipaddr.isValid(unwrappedHostname) && !isPublicIpAddress(unwrappedHostname)) {
-    return null;
-  }
-
-  if (isTunnelingHost(hostname)) {
-    return null;
-  }
-
+  const unwrapped = hostname.replace(/^\[|\]$/gu, '');
+  if (ipaddr.isValid(unwrapped) && !isPublicIpAddress(unwrapped)) return null;
   return parsed;
 }
 

@@ -43,8 +43,32 @@ try {
   const catalog = await client.listTools();
   assert.ok(catalog.tools.some((tool) => tool.name === 'ocr_extract'));
   assert.ok(catalog.tools.some((tool) => tool.name === 'ocr_read_artifact'));
+  assert.ok(catalog.tools.some((tool) => tool.name === 'ocr_inspect'));
+  assert.ok(catalog.tools.some((tool) => tool.name === 'ocr_status'));
+  assert.ok(catalog.tools.some((tool) => tool.name === 'ocr_doctor'));
   const capabilities = await client.callTool({ name: 'ocr_capabilities', arguments: {} });
   assert.equal(capabilities.structuredContent.capabilities.protocolVersion, 2);
+  const inspected = await client.callTool({
+    name: 'ocr_inspect',
+    arguments: { inputs: [{ type: 'path', path: 'scan.jpg' }] },
+  });
+  assert.equal(inspected.isError, undefined);
+  assert.equal(inspected.structuredContent.validFiles, 1);
+  assert.match(inspected.structuredContent.files[0].sha256, /^[a-f0-9]{64}$/u);
+  // An 11 MB base64 payload must fail validation cleanly without closing stdio.
+  const hugeBase64 = await client.callTool({
+    name: 'ocr_inspect',
+    arguments: { inputs: [{ type: 'base64', data: 'A'.repeat(11 * 1024 * 1024), mimeType: 'image/png', name: 'huge.png' }] },
+  });
+  assert.equal(hugeBase64.isError, true);
+  const stillConnected = await client.callTool({ name: 'ocr_capabilities', arguments: {} });
+  assert.equal(stillConnected.structuredContent.capabilities.limits.inlineBase64Bytes, 5 * 1024 * 1024);
+  const doctor = await client.callTool({ name: 'ocr_doctor', arguments: { noConfig: true } });
+  assert.equal(doctor.structuredContent.node.ok, true);
+  assert.equal(doctor.structuredContent.configuration.ok, true);
+  const status = await client.callTool({ name: 'ocr_status', arguments: { outputDirectory: '.' } });
+  assert.equal(status.isError, true);
+  assert.equal(JSON.parse(status.content[0].text).error.code, 'INPUT_NOT_FOUND');
 
   const progress = [];
   const dryRun = await client.callTool({

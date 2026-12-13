@@ -21,6 +21,7 @@ import {
   presetRunResultFromText,
   runExtractionPreset,
 } from './engine';
+import { createProviderExecutionContext } from '../providers/runtime';
 import { getExtractionPreset } from './presets';
 
 function currency(value: unknown, extra: { currency?: string } = {}): { value: unknown; warnings: string[] } {
@@ -388,7 +389,7 @@ describe('template max tokens', () => {
       text: presetText({ full_name: { value: 'Nina', confidence: 0.9 }, company: { value: 'Orbit', confidence: 0.9 } }),
       candidates: [{ finishReason: 'STOP' }],
     });
-    const config = { apiKey: 'k', model: 'gemini-3.5-flash-lite' as const, thinkingConfig: { level: 'MINIMAL' as const, includeThoughts: false } };
+    const config = { apiKey: 'k', model: 'gemini-3.5-flash-lite' as const, thinkingConfig: { level: 'MINIMAL' as const, includeThoughts: false }, runtime: createProviderExecutionContext() };
     const card = getExtractionPreset('business-card');
     await runExtractionPreset('data:image/png;base64,AA==', 'image/png', config, card);
     await runExtractionPreset('data:image/png;base64,AA==', 'image/png', config, card, { maxTokens: 4096 });

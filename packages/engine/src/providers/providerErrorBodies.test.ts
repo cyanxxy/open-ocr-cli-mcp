@@ -8,6 +8,7 @@ import {
   ProviderApiError,
 } from './openaiCompatible';
 import { isQuotaExhaustedError, providerRetryAfterMs } from './retry';
+import { createProviderExecutionContext } from './runtime';
 import type { ProviderRuntimeConfig } from './types';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -20,6 +21,7 @@ function config(overrides: Partial<ProviderRuntimeConfig> = {}): ProviderRuntime
     apiKeyEnv: 'OPEN_OCR_API_KEY',
     model: 'vision-model',
     baseUrl: 'http://127.0.0.1:1/v1',
+    runtime: createProviderExecutionContext(),
     ...overrides,
   };
 }

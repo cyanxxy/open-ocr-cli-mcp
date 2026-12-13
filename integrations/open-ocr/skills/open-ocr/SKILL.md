@@ -66,21 +66,25 @@ unknown keys ignored).
 
 Check the provider's `inputImageMimeTypes` before choosing a document: the profiles differ and the differences are not intuitive. The default `gemini` profile accepts HEIC/HEIF but **not** GIF; `kimi` accepts both; `muse` and `openrouter` accept GIF but not HEIC/HEIF; `openai-compatible` refuses PDFs outright. A rejected type fails locally as `INPUT_INVALID` before any billed request.
 
-Run `open-ocr-cli doctor --check-credentials --json` before a paid extraction when credential or provider setup is uncertain. A dry run validates only local inputs and configuration; it does not prove endpoint access. Never request, print, copy, or store a raw API key. The CLI reads credentials only from configured environment variables.
+Run `open-ocr-cli inspect <inputs...> --json` to check MIME type, file size, image dimensions, PDF page count, and SHA-256 locally without credentials. Run `open-ocr-cli doctor --check-credentials --json` before a paid extraction when credential or provider setup is uncertain. A dry run validates only local inputs and configuration; it does not prove endpoint access. Never request, print, copy, or store a raw API key. The CLI reads credentials only from configured environment variables.
 
 ## Choose the Smallest Suitable Mode
 
 - Use `simple` for transcription, Markdown, general JSON, and custom-schema extraction.
 - Use `template` with a discovered preset for common invoices, receipts, resumes, and business cards.
 - Use `agentic` only for difficult layouts, uncertain fields, or documents that need iterative regional re-OCR. It can make multiple provider requests.
-- Use a custom schema only when the caller needs an exact JSON shape. Do not combine a schema with a preset.
+- Use a custom schema only when the caller needs an exact JSON shape (supported on `simple` and `web` JSON runs). Do not combine a schema with a preset.
+- Use `extraction.pages` (1-based ranges such as `"1-3,5"`, up to 50 pages per document; see `capabilities.limits.selectedPdfPages`) to process only the needed pages of a large PDF.
+- Use `extraction.instructions` in any mode (`simple`, `template`, `agentic`, or `web`) to pass concise extraction guidance.
 - Use `extraction.progress: "standard"` for normal agentic observability, `"off"` when no progress is needed, and `"detailed"` only when the task explicitly needs provider reasoning or tool payloads. Detailed events can contain sensitive document data. Visibility never controls provider reasoning continuity.
 
 Several request fields are mode-scoped. Sending one outside its mode does not fail the run; it is dropped and reported in the result's `warnings` array (and as a `run.warning` event on a JSONL stream), so set only the fields the chosen mode consumes:
 
 | Field | Honoured in |
 | --- | --- |
-| `extraction.instructions`, `extraction.detectImages`, `extraction.detectMath` | simple |
+| `extraction.detectImages`, `extraction.detectMath` | simple |
+| `extraction.instructions` | simple, template, agentic, web |
+| `extraction.pages` | simple, template, agentic (PDF inputs) |
 | `extraction.maxIterations`, `extraction.confidenceThreshold`, `extraction.progress` | agentic |
 | `execution.retries` | simple, template |
 
@@ -127,9 +131,9 @@ A `path` input naming a directory is scanned recursively, skipping hidden entrie
 
 `capabilities.limits.request` lists the `min` and `max` of every numeric request field; use it instead of reading the schema for a ceiling. Option errors on `run` and MCP name request fields such as `execution.concurrency`, never `extract` flags.
 
-For a binary stdin document, store the request in a file and use one input such as `{ "type": "stdin", "name": "scan.png" }`, then pipe the bytes to `open-ocr-cli run --request request.json`. The CLI sniffs supported media when the name or MIME type is omitted. Do not use `--request -` at the same time because request JSON and document bytes cannot share stdin.
+For a binary stdin document, store the request in a file and use one input such as `{ "type": "stdin", "name": "scan.png" }`, then pipe the bytes to `open-ocr-cli run --request request.json`. The CLI sniffs supported media when the name or MIME type is omitted. Do not use `--request -` at the same time because request JSON and document bytes cannot share stdin. For an in-memory image or PDF (especially over MCP without writing a temporary file), pass `{ "type": "base64", "data": "<base64>", "mimeType": "image/png", "name": "scan.png" }` (capped at 5 MB decoded / 7,000,000 chars — see `capabilities.limits.inlineBase64Bytes`; use a `path` or `stdin` input for larger files).
 
-For public URLs, use one or more `{ "type": "url", "url": "https://..." }` inputs and optionally set `web.analysis` to `individual`, `combined`, or `comparison`. URL inputs cannot be mixed with local files and support simple Markdown or JSON extraction. They use the same lifecycle events, cost/rate controls, timeout, delivery, and resume service as local OCR jobs.
+For public URLs, use one or more `{ "type": "url", "url": "https://..." }` inputs and optionally set `web.analysis` to `individual`, `combined`, or `comparison`. URL inputs cannot be mixed with local files and support Markdown, JSON, custom JSON Schema (`schema`/`schemaPath`), `instructions`, and `maxTokens`. They use the same lifecycle events, cost/rate controls, timeout, delivery, and resume service as local OCR jobs.
 
 Set top-level `"noConfig": true` or pass `--no-config` to ignore all configuration files and the project `.env`; do not combine these with `configPath`. `OPEN_OCR_NO_CONFIG=1` skips ambient user/project configuration and `.env` but still permits one explicit config file. In either case, environment overrides still apply: pass explicit provider/model/options and control ambient `OPEN_OCR_*` variables for reproducibility.
 
@@ -161,7 +165,7 @@ Consume `document.progress.step`, not display prose. Steps are typed as runtime,
 
 Check `ok`, `status`, `warnings`, and each document status before using output. With reference delivery, read paths from `documents[].artifacts`; dry runs return `documents[].plannedArtifacts`. Inline delivery may return the requested value in `documents[].content`, but do not request inline delivery for large or multi-document work. An agentic document's JSON artifact is the typed `agenticResult` shape (`fields`, `confidence`, `iterations`, `stopReason`, document analysis); treat a `stopReason` other than `succeeded` as partial.
 
-Over MCP, call `ocr_capabilities` first: its `structuredContent` is `{ workingDirectory, capabilities }`. Relative tool-argument paths resolve against `workingDirectory`; prefer absolute paths. Inputs, `configPath`, `schemaPath`, and `outputDirectory` must resolve inside `workingDirectory` (symbolic links included), output may not go into hidden directories other than `.open-ocr-results`, `configPath` cannot set routing keys such as `baseUrl` or `apiKeyEnv`, and operator-configured limits are ceilings that a larger argument is lowered to; treat a refusal as final rather than working around it. Discover tool schemas with `tools/list`: extraction options are flat tool arguments, not the nested CLI request. Tool calls block until the batch finishes, so set `maxFiles`, `maxTotalMb`, and `timeoutSeconds`, and read `warnings` in the OCR result's `structuredContent`. The client deadline must cover the whole batch. Stdin documents are unavailable because MCP owns stdin.
+Over MCP, call `ocr_capabilities` first: its `structuredContent` is `{ workingDirectory, capabilities }`. Relative tool-argument paths resolve against `workingDirectory`; prefer absolute paths. Use `ocr_inspect` to check local or `base64` inputs (MIME type, size, dimensions, PDF page count, SHA-256), `ocr_status` to audit an existing output directory, and `ocr_doctor` to check local configuration and credential status without exposing secrets. Inputs, `configPath`, `schemaPath`, and `outputDirectory` must resolve inside `workingDirectory` (symbolic links included), output may not go into hidden directories other than `.open-ocr-results`, `configPath` cannot set routing keys such as `baseUrl` or `apiKeyEnv`, and operator-configured limits are ceilings that a larger argument is lowered to; treat a refusal as final rather than working around it. Discover tool schemas with `tools/list`: extraction options are flat tool arguments, not the nested CLI request. Tool calls block until the batch finishes, so set `maxFiles`, `maxTotalMb`, and `timeoutSeconds`, and read `warnings` in the OCR result's `structuredContent`. The client deadline must cover the whole batch. Stdin documents are unavailable because MCP owns stdin; use `path` or inline `base64` inputs instead.
 
 When the host cannot read server-local paths, use `ocr_read_artifact` with the
 exact `resource_link` URI issued by the running MCP server. Start at `offset: 0`,

@@ -119,8 +119,6 @@ describe('CLI command exit contracts', () => {
         'extract',
         input,
         '--quiet',
-        // Still accepted after automatic stale-lock recovery made it redundant.
-        '--force-unlock',
       ]);
     } catch (error) {
       thrown = error;
@@ -1096,6 +1094,57 @@ describe('bare CLI invocation', () => {
     } finally {
       stdout.mockRestore();
       restoreTTY();
+    }
+  });
+});
+
+describe('inspect command and new CLI features', () => {
+  it('inspects valid and invalid local files as JSON without requiring credentials', async () => {
+    delete process.env.GEMINI_API_KEY;
+    const validFile = path.join(directory, 'ok.jpg');
+    const badFile = path.join(directory, 'bad.png');
+    await writeFile(validFile, new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0, 1, 2, 3]));
+    await writeFile(badFile, 'not a png');
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await createProgram().parseAsync(['node', 'open-ocr-cli', 'inspect', validFile, '--no-config', '--json']);
+      const okReport = JSON.parse(stdout.mock.calls.flat().join('')) as { totalFiles: number; validFiles: number; invalidFiles: number };
+      expect(okReport).toMatchObject({ totalFiles: 1, validFiles: 1, invalidFiles: 0 });
+      expect(process.exitCode).toBe(0);
+
+      stdout.mockClear();
+      await createProgram().parseAsync(['node', 'open-ocr-cli', 'inspect', badFile, '--no-config', '--json']);
+      const badReport = JSON.parse(stdout.mock.calls.flat().join('')) as { invalidFiles: number };
+      expect(badReport.invalidFiles).toBe(1);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      stdout.mockRestore();
+    }
+  });
+
+  it('forwards custom schema compatibility warnings into extract --jsonl priorWarnings', async () => {
+    const doc = path.join(directory, 'doc.jpg');
+    const schema = path.join(directory, 'compat.schema.json');
+    await writeFile(doc, new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0, 1, 2, 3]));
+    await writeFile(schema, JSON.stringify({
+      type: 'object',
+      properties: { items: { type: 'array', items: { type: 'string' }, maxItems: 500 } },
+    }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    mocks.runBatch.mockResolvedValueOnce({
+      version: 1, startedAt: '', completedAt: '', durationMs: 0, total: 1, succeeded: 0, partial: 0, failed: 0, skipped: 1,
+      mode: 'simple', provider: 'gemini', gateway: 'direct', model: 'gemini-3.8-flash',
+      usage: { requests: 0, inputTokens: 0, outputTokens: 0, thoughtTokens: 0, toolTokens: 0, cachedTokens: 0, totalTokens: 0, estimatedCostUsd: 0 },
+      costLimitReached: false, results: [],
+    });
+    try {
+      await createProgram().parseAsync([
+        'node', 'open-ocr-cli', 'extract', doc, '--schema', schema, '--dry-run', '--jsonl', '--quiet', '--no-config',
+      ]);
+      const passedRuntime = mocks.runBatch.mock.calls.at(-1)?.[2] as { priorWarnings?: string[] } | undefined;
+      expect(passedRuntime?.priorWarnings?.some((w) => w.includes('maxItems'))).toBe(true);
+    } finally {
+      stderr.mockRestore();
     }
   });
 });

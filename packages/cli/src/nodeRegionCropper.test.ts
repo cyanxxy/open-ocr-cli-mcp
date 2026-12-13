@@ -1,4 +1,5 @@
 import { createCanvas } from '@napi-rs/canvas';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -18,7 +19,7 @@ vi.mock('@napi-rs/canvas', async (importOriginal) => {
   };
 });
 
-import { MAX_PDF_RENDER_PIXELS, nodeRegionCropper } from './nodeRegionCropper';
+import { inspectImageMetadata, MAX_PDF_RENDER_PIXELS, nodeRegionCropper, pdfjsDocumentAssetOptions, renderPdfPages } from './nodeRegionCropper';
 
 /** A one-page PDF built in memory, optionally painting one image XObject over the whole page. */
 function onePagePdf(options: {
@@ -247,5 +248,45 @@ describe('Node region cropper', () => {
     controller.abort();
     await expect(nodeRegionCropper(pdfDataUrl(onePagePdf({ mediaBox: 100 })), 'application/pdf', FULL_PAGE, controller.signal))
       .rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('auto-orients EXIF-rotated JPEGs before cropping and inspecting dimensions', async () => {
+    // 200x100 raw buffer (red on left half, blue on right half), tagged EXIF orientation 6 (90° CW):
+    // Visually 100x200 with red on top half and blue on bottom half.
+    const left = await sharp({ create: { width: 100, height: 100, channels: 3, background: { r: 240, g: 20, b: 20 } } }).png().toBuffer();
+    const right = await sharp({ create: { width: 100, height: 100, channels: 3, background: { r: 20, g: 20, b: 240 } } }).png().toBuffer();
+    const rotatedJpeg = await sharp({ create: { width: 200, height: 100, channels: 3, background: { r: 0, g: 0, b: 0 } } })
+      .composite([{ input: left, left: 0, top: 0 }, { input: right, left: 100, top: 0 }])
+      .withMetadata({ orientation: 6 })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    const meta = await inspectImageMetadata(rotatedJpeg);
+    expect(meta).toMatchObject({ width: 100, height: 200, format: 'jpeg' });
+
+    const topCrop = await nodeRegionCropper(
+      `data:image/jpeg;base64,${rotatedJpeg.toString('base64')}`,
+      'image/jpeg',
+      { page: 1, x: 0.1, y: 0.1, width: 0.8, height: 0.3, units: 'normalized' },
+    );
+    const [r, , b] = await meanColour(topCrop.dataUrl);
+    expect(r).toBeGreaterThan(200);
+    expect(b).toBeLessThan(60);
+  });
+
+  it('renders selected PDF pages into PNG MediaInput buffers for --pages', async () => {
+    const bytes = await readFile(path.resolve(process.cwd(), 'evals/corpus/invoice.pdf'));
+    const pages = await renderPdfPages(bytes, [1]);
+    expect(pages).toHaveLength(1);
+    expect(pages[0].mimeType).toBe('image/png');
+    expect(pages[0].dataUrl).toMatch(/^data:image\/png;base64,/u);
+  });
+
+  it('provides pdf.js CMap, standard font, and WASM directories for non-embedded CJK and standard fonts', () => {
+    const assets = pdfjsDocumentAssetOptions();
+    expect(assets.cMapPacked).toBe(true);
+    expect(existsSync(assets.cMapUrl)).toBe(true);
+    expect(existsSync(assets.standardFontDataUrl)).toBe(true);
+    expect(existsSync(assets.wasmUrl)).toBe(true);
   });
 });

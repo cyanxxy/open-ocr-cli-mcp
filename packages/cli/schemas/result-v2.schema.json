@@ -155,6 +155,7 @@
         "nextAction": { "enum": ["review_partial_output", "increase_max_iterations", "retry_document", "increase_timeout", "increase_max_cost"] },
         "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
         "plannedArtifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
+        "selectedPages": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "uniqueItems": true },
         "content": { "$ref": "#/$defs/content" },
         "warnings": { "$ref": "#/$defs/warnings" },
         "error": { "$ref": "error-v2.schema.json" }

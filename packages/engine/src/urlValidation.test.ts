@@ -31,6 +31,13 @@ describe('urlValidation', () => {
 
     it('rejects loopback and localhost hosts', () => {
       expect(parseSupportedHttpUrl('http://localhost/path')).toBeNull();
+      expect(parseSupportedHttpUrl('http://localhost./path')).toBeNull();
+      expect(parseSupportedHttpUrl('http://app.localhost/path')).toBeNull();
+      expect(parseSupportedHttpUrl('http://printer.local/path')).toBeNull();
+      expect(parseSupportedHttpUrl('http://metadata.google.internal/computeMetadata/v1/')).toBeNull();
+      expect(parseSupportedHttpUrl('http://metadata.google.internal./')).toBeNull();
+      expect(parseSupportedHttpUrl('http://metadata.goog/')).toBeNull();
+      expect(parseSupportedHttpUrl('http://instance-data/')).toBeNull();
       expect(parseSupportedHttpUrl('http://127.0.0.1/foo')).toBeNull();
       expect(parseSupportedHttpUrl('http://0.0.0.0/')).toBeNull();
       expect(parseSupportedHttpUrl('http://[::1]/')).toBeNull();
